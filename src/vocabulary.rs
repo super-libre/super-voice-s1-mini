@@ -75,7 +75,16 @@ impl Vocabulary {
         match serde_json::from_str::<Vec<String>>(value) {
             Ok(terms) => Self::new(terms),
             Err(e) => {
-                log::warn!("{HEADER} is not a JSON array of strings ({e}); ignoring it");
+                // The error can quote the terms, which are the user's words:
+                // the warning names only where it failed.
+                log::warn!(
+                    "{HEADER} is not a JSON array of strings ({:?} error at line {}, column \
+                     {}); ignoring it",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                );
+                log::debug!("{HEADER}: {e}");
                 Self::new(Vec::new())
             }
         }
