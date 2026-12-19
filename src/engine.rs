@@ -7,7 +7,8 @@
 //! trained prompt around a transcript, decodes greedily until the end-of-turn
 //! token, and returns the text — chunking a transcript that overflows the
 //! model's input budget first (see [`crate::chunk`]). A piece whose decode
-//! never ends its turn comes back as it went in.
+//! never ends its turn comes back as it went in, and so does one whose
+//! cleanup lost too much of what was said (see [`crate::guard`]).
 //!
 //! Everything here is synchronous and compute-bound, and the model is not
 //! `Send`, so it lives on [`crate::model_thread`] and the handlers send it
@@ -26,6 +27,7 @@ use tokenizers::Tokenizer;
 
 use crate::chunk;
 use crate::gguf::Gguf;
+use crate::guard::Guard;
 use crate::progress::{Finish, Measure, Phase, Report, Step, Tracker};
 use crate::prompt::{Control, format_prompt};
 use crate::qwen3::config::TextConfig;
@@ -637,6 +639,9 @@ impl Engine {
     /// An empty result is a valid answer — a transcript of nothing but filler
     /// normalizes to nothing — and is returned as such.
     ///
+    /// Under [`Guard::On`], a piece whose cleanup dropped too much of what was
+    /// said, or wrote far more than was said, comes back as it went in.
+    ///
     /// # Errors
     /// If the transcript cannot be tokenized or the output decoded, or the
     /// decode was cancelled.
@@ -644,6 +649,7 @@ impl Engine {
         &mut self,
         text: &str,
         control: Control,
+        guard: Guard,
         cancel: &AtomicBool,
     ) -> Result<String> {
         let pieces = chunk::chunk(text, INPUT_TOKEN_BUDGET, |s| self.count_tokens(s));
@@ -657,10 +663,13 @@ impl Engine {
         for piece in &pieces {
             let prompt = format_prompt(piece, control);
             // A decode that never ended its turn ran on past the piece, and
-            // what it wrote after the piece is not what the user said. The
-            // piece keeps its words, uncleaned, and the rest still are.
+            // what it wrote after the piece is not what the user said; a
+            // cleanup the guard turns down lost some of what they did say.
+            // Either way the piece keeps its words, uncleaned, and the rest
+            // are still cleaned.
             let output = self
                 .generate(&prompt, cancel)?
+                .filter(|output| guard.keeps(piece, output))
                 .unwrap_or_else(|| piece.clone());
             outputs.push(output);
         }
@@ -1019,6 +1028,7 @@ mod tests {
             .normalize(
                 "so um hello there",
                 Control::default(),
+                Guard::On,
                 &AtomicBool::new(false),
             )
             .unwrap();
@@ -1042,11 +1052,16 @@ mod tests {
         );
         // Neither piece's decode ends its turn: both keep their words.
         let text = engine
-            .normalize(&long, Control::default(), &AtomicBool::new(false))
+            .normalize(
+                &long,
+                Control::default(),
+                Guard::On,
+                &AtomicBool::new(false),
+            )
             .unwrap();
         assert_eq!(text, long.trim());
         let err = engine
-            .normalize(&long, Control::default(), &AtomicBool::new(true))
+            .normalize(&long, Control::default(), Guard::On, &AtomicBool::new(true))
             .unwrap_err();
         assert_eq!(err.to_string(), "cancelled");
     }
