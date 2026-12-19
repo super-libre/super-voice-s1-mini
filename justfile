@@ -99,14 +99,14 @@ test *args:
 fetch-model:
     #!/usr/bin/env bash
     set -euo pipefail
-    grep -o 'url = "[^"]*", destination = "models/s1-mini-q4_k_m/[^"]*"' backend.toml |
+    grep -o 'url = "[^"]*", destination = "models/s1-mini/[^"]*"' backend.toml |
     while read -r line; do
         url=$(echo "$line" | sed 's/url = "\([^"]*\)".*/\1/')
         dest="target/test-backend/$(echo "$line" | sed 's/.*destination = "\([^"]*\)"/\1/')"
         mkdir -p "$(dirname "$dest")"
         [ -f "$dest" ] || curl -fL --retry 3 -o "$dest" "$url"
     done
-    echo "s1-mini-q4_k_m in target/test-backend/models/s1-mini-q4_k_m"
+    echo "s1-mini in target/test-backend/models/s1-mini"
 
 # Run the gated real-model test against the files `fetch-model` provisions,
 # on whatever accelerator the args name:

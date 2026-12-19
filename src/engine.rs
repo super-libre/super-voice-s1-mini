@@ -33,7 +33,7 @@ use crate::qwen3::model::{Qwen3, window_for};
 
 /// The models `backend.toml` declares, the only names a load or a prepare
 /// accepts. A test holds this list to the manifest's.
-pub const MODELS: &[&str] = &["s1-mini-q4_k_m"];
+pub const MODELS: &[&str] = &["s1-mini"];
 
 /// Transcript tokens per piece. The model card recommends inputs under about a
 /// thousand tokens in total; the prompt scaffolding takes ~70 of those, and

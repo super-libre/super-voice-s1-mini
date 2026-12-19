@@ -709,14 +709,14 @@ mod tests {
         {
             let mut st = state.status();
             st.state = LoadState::Ready;
-            st.model = Some("s1-mini-q4_k_m".to_string());
+            st.model = Some("s1-mini".to_string());
             st.device = Some("cuda".to_string());
             st.reason = Some("recovered".to_string());
         }
         let resp = router(state).oneshot(get("/v1/status")).await.unwrap();
         let v = json_body(resp).await;
         assert_eq!(v["state"], "ready");
-        assert_eq!(v["model"]["name"], "s1-mini-q4_k_m");
+        assert_eq!(v["model"]["name"], "s1-mini");
         assert_eq!(v["device"], "cuda");
         assert_eq!(v["reason"], "recovered");
     }
@@ -775,7 +775,7 @@ mod tests {
     #[tokio::test]
     async fn an_undeclared_model_is_invalid() {
         for route in ["/v1/load", "/v1/prepare"] {
-            for name in ["whisper-tiny", "../s1-mini-q4_k_m"] {
+            for name in ["whisper-tiny", "../s1-mini"] {
                 let state = test_state();
                 let resp = router(Arc::clone(&state))
                     .oneshot(post_json(route, &json!({ "name": name })))
@@ -793,7 +793,7 @@ mod tests {
         let state = test_state();
         state.status().state = LoadState::Loading;
         let resp = router(state)
-            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini-q4_k_m" })))
+            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini" })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -808,12 +808,12 @@ mod tests {
         let resp = router(Arc::clone(&state))
             .oneshot(post_json(
                 "/v1/load",
-                &json!({ "name": "s1-mini-q4_k_m", "device": "cpu" }),
+                &json!({ "name": "s1-mini", "device": "cpu" }),
             ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        assert_eq!(state.status().model.as_deref(), Some("s1-mini-q4_k_m"));
+        assert_eq!(state.status().model.as_deref(), Some("s1-mini"));
     }
 
     #[tokio::test]
@@ -823,7 +823,7 @@ mod tests {
         let resp = router(Arc::clone(&state))
             .oneshot(post_json(
                 "/v1/load",
-                &json!({ "name": "s1-mini-q4_k_m", "device": "cpu" }),
+                &json!({ "name": "s1-mini", "device": "cpu" }),
             ))
             .await
             .unwrap();
@@ -840,10 +840,7 @@ mod tests {
             let state = test_state();
             state.status().state = begun;
             let resp = router(state)
-                .oneshot(post_json(
-                    "/v1/prepare",
-                    &json!({ "name": "s1-mini-q4_k_m" }),
-                ))
+                .oneshot(post_json("/v1/prepare", &json!({ "name": "s1-mini" })))
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -857,10 +854,7 @@ mod tests {
             let state = test_state();
             state.status().state = begun;
             let resp = router(Arc::clone(&state))
-                .oneshot(post_json(
-                    "/v1/prepare",
-                    &json!({ "name": "s1-mini-q4_k_m" }),
-                ))
+                .oneshot(post_json("/v1/prepare", &json!({ "name": "s1-mini" })))
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::ACCEPTED);
@@ -876,15 +870,12 @@ mod tests {
     async fn a_prepare_without_its_files_goes_back_to_starting() {
         let state = test_state();
         let resp = router(Arc::clone(&state))
-            .oneshot(post_json(
-                "/v1/prepare",
-                &json!({ "name": "s1-mini-q4_k_m" }),
-            ))
+            .oneshot(post_json("/v1/prepare", &json!({ "name": "s1-mini" })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let ended = wait_for(&state, |now| !matches!(now, LoadState::Preparing)).await;
-        if Engine::kernels_built("s1-mini-q4_k_m") {
+        if Engine::kernels_built("s1-mini") {
             assert!(matches!(ended, LoadState::Prepared));
         } else {
             assert!(matches!(ended, LoadState::Starting));
@@ -910,12 +901,12 @@ mod tests {
         let preparing = Arc::clone(&state);
         assert!(state.model.submit(move |_| {
             held.recv().unwrap();
-            run_prepare(&preparing, "s1-mini-q4_k_m", None);
+            run_prepare(&preparing, "s1-mini", None);
         }));
         let app = router(Arc::clone(&state));
         let resp = app
             .clone()
-            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini-q4_k_m" })))
+            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini" })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);

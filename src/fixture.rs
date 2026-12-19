@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::gguf::tests::{MetadataValue, Rng, q4k_bytes, q6k_bytes, write_gguf};
 
 /// The model the fixture is installed as: the manifest's.
-pub const MODEL: &str = "s1-mini-q4_k_m";
+pub const MODEL: &str = "s1-mini";
 
 /// The checkpoint's file name, as the manifest provisions it.
 pub const GGUF: &str = "s1-mini-q4_k_m.gguf";

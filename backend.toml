@@ -160,8 +160,9 @@
   # a finished transcript, never over /v1/transcribe. Selected in the settings
   # app under Models → Post-processing.
   #
-  # Release v1 of the model, in the Q4_K_M build the model card recommends and
-  # measured its accuracy on. Pinned to the Hugging Face commits that
+  # Release v1 of the model, as the Q4_K_M GGUF the model card recommends and
+  # measured its accuracy on. The name carries no quantization, as no backend's
+  # does; the file keeps upstream's name. Pinned to the Hugging Face commits that
   # published it and to the bytes' SHA-256, so what the daemon downloads is
   # what was reviewed. The tokenizer and `config.json` are Qwen3's, shipped in
   # the model's own repo. The repo also carries an f16 conversion; it is the
@@ -173,7 +174,7 @@
   # GGUF downloads: `config.json` for the shapes, and the tokenizer.
 
 [[models]]
-  name                 = "s1-mini-q4_k_m"
+  name                 = "s1-mini"
   role                 = "post_processor"
   # The vocabulary of the user's dictation context, as an `x-stt-vocabulary`
   # header. The model has nowhere to read it, so the backend applies it around
@@ -193,12 +194,12 @@
   # higher for a few seconds (2.94 GiB there).
   estimated_vram_bytes = 1610612736
   prepare_files        = [
-    "models/s1-mini-q4_k_m/config.json",
-    "models/s1-mini-q4_k_m/tokenizer.json",
+    "models/s1-mini/config.json",
+    "models/s1-mini/tokenizer.json",
   ]
 
   files = [
-    { url = "https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c/s1-mini-q4_k_m.gguf", destination = "models/s1-mini-q4_k_m/s1-mini-q4_k_m.gguf", sha256 = "3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634" },
-    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/tokenizer.json", destination = "models/s1-mini-q4_k_m/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
-    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/config.json", destination = "models/s1-mini-q4_k_m/config.json", sha256 = "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd" },
+    { url = "https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c/s1-mini-q4_k_m.gguf", destination = "models/s1-mini/s1-mini-q4_k_m.gguf", sha256 = "3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634" },
+    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/tokenizer.json", destination = "models/s1-mini/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
+    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/config.json", destination = "models/s1-mini/config.json", sha256 = "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd" },
   ]

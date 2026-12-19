@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Gated real-model E2E. `just test-e2e` fetches the three files
-//! `backend.toml` lists for `s1-mini-q4_k_m` and runs it:
+//! `backend.toml` lists for `s1-mini` and runs it:
 //!   just test-e2e [--no-default-features --features cuda]
-//! or, with the files already under `<dir>/models/s1-mini-q4_k_m`:
+//! or, with the files already under `<dir>/models/s1-mini`:
 //!   SUPER_VOICE_TEST_S1_MINI=1 SUPER_VOICE_BACKEND_DIR=<dir> \
 //!   cargo test --release [--no-default-features --features cuda] \
 //!     --test process_e2e -- --nocapture
