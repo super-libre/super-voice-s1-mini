@@ -29,7 +29,7 @@ use crate::gguf::Gguf;
 use crate::progress::{Finish, Measure, Phase, Report, Step, Tracker};
 use crate::prompt::{Control, format_prompt};
 use crate::qwen3::config::TextConfig;
-use crate::qwen3::model::Qwen3;
+use crate::qwen3::model::{Qwen3, window_for};
 
 /// The models `backend.toml` declares, the only names a load or a prepare
 /// accepts. A test holds this list to the manifest's.
@@ -80,9 +80,8 @@ const MAX_LOOP_PERIOD: usize = 16;
 /// |    200 |     256 |           256  |
 /// |    100 |     128 |           256  |
 ///
-/// The longest goes first: its last step grows the caches to 2048 positions,
-/// which drops the steps captured over the smaller ones, and the rungs after
-/// it capture theirs over the caches every request then uses.
+/// The cache is sized for the largest window before the first rung, so it
+/// never grows and leaves its smaller buffer behind in the memory pool.
 const WARM_UP_PROMPTS: [usize; 5] = [1022, 600, 400, 200, 100];
 
 /// The one rung a CPU build warms, which compiles nothing: it only proves the
@@ -239,8 +238,7 @@ static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Must run before the first device is created, because the configuration is
 /// frozen the first time anything reads it.
 pub fn configure_kernel_cache(cache_dir: &Path) {
-    use burn::cubecl::config::cache::CacheConfig;
-    use burn::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
+    use burn::cubecl::config::{CacheConfig, CubeClRuntimeConfig, RuntimeConfig};
 
     let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
     config.compilation.cache = true;
@@ -533,6 +531,14 @@ impl Engine {
         let entries = crate::progress::cache_entries();
         tracker.enter(step, measure);
         let warmed = engine.warm_up(&runs).map_err(LoadError::Failed);
+        // The warm-up leaves the dynamic pools holding what its prefills and
+        // steps needed, and on a cold kernel cache the buffers autotune
+        // benchmarked; the cleanup hands them back. The requests grow the
+        // pools back by about 230 MB, so it pays off most on a cold load: idle
+        // memory after one fell from about 1.6 to 0.85 GiB on the BC-250
+        // (`docs/port-notes.md`). The weights live in the persistent pool,
+        // which a cleanup leaves alone.
+        device.memory_cleanup();
         // What `WARM_UP_CACHE_ENTRIES` is calibrated against, on a cold load.
         log::info!(
             "the warm-up wrote {} kernel-cache entries",
@@ -576,6 +582,11 @@ impl Engine {
     fn warm_up(&mut self, runs: &AtomicU64) -> Result<bool> {
         let started = std::time::Instant::now();
         let prompts = warm_up_prompts();
+        // The last step of the longest rung feeds its token at this position.
+        let longest = prompts.iter().max().copied().unwrap_or(0);
+        let last = longest + WARM_UP_TOKENS - 2;
+        catching(|| self.model.reserve(window_for(last)))
+            .map_err(|panic| anyhow!("the model cannot run: {panic}"))?;
         for &len in prompts {
             let prompt = vec![0; len];
             let run = catching(|| {

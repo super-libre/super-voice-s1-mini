@@ -20,6 +20,7 @@
 
 pub mod checkpoint;
 pub mod config;
+pub mod kquant;
 pub mod model;
 pub mod transformer;
 
@@ -54,6 +55,40 @@ pub(crate) fn linear_layout(device: &Device) -> LinearLayout {
     } else {
         LinearLayout::Col
     }
+}
+
+/// The kernels the decoder runs where it has a choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kernels {
+    /// The fused ones, wherever the device and the weights allow them: the query and key, and
+    /// the gate and up, projections as one matrix each; the down projection with the `SiLU` and
+    /// product in its matvec; the hidden norms as `burn_kquant::rms_norm`; and the head norms
+    /// with their rotation as `burn_kquant::norm_rope`.
+    Fused,
+    /// The composed operations those replace: separate projections, the `SiLU` and product
+    /// before the down projection, Burn's `RmsNorm` for the hidden norms, and the head norms
+    /// (`burn_kquant::rms_norm`) then the rotation (`rotary_encoding`). Only tests build it, to
+    /// hold the fused kernels to what they replace.
+    #[cfg(test)]
+    Composed,
+}
+
+impl Kernels {
+    /// Whether these are [`Kernels::Composed`]: never outside tests.
+    pub(crate) fn composed(self) -> bool {
+        match self {
+            Kernels::Fused => false,
+            #[cfg(test)]
+            Kernels::Composed => true,
+        }
+    }
+}
+
+/// Whether the model keeps its k-quant weights as blocks on `device`: on
+/// every GPU, where `burn-kquant`'s kernels run, unless `S1_MINI_WEIGHTS=dense`
+/// asks for the dequantized weights, to compare against them.
+pub(crate) fn keeps_blocks(device: &Device) -> bool {
+    burn_kquant::available(device) && std::env::var("S1_MINI_WEIGHTS").as_deref() != Ok("dense")
 }
 
 /// Whether `device` is Burn's flex CPU backend.

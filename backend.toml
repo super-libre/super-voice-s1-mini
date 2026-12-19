@@ -88,6 +88,19 @@
   target = "aarch64-unknown-linux-gnu"
   accel  = "cpu"
 
+  # The ARM boards and laptops whose GPU has a Vulkan driver (Mesa's
+  # Panfrost, Turnip and Asahi, among others). No CUDA or ROCm on ARM here.
+
+[[assets.subprocess]]
+  file       = "s1-mini-aarch64-unknown-linux-gnu-vulkan.tar.gz"
+  target     = "aarch64-unknown-linux-gnu"
+  accel      = "vulkan"
+  vulkan_api = "1.2"
+
+  # macOS. Metal is the GPU path on every Mac, Apple Silicon or an Intel
+  # one's AMD or Intel GPU, with the kernels compiled at runtime to the Metal
+  # Shading Language.
+
 [[assets.subprocess]]
   file   = "s1-mini-aarch64-apple-darwin-metal.tar.gz"
   target = "aarch64-apple-darwin"
@@ -96,6 +109,16 @@
 [[assets.subprocess]]
   file   = "s1-mini-aarch64-apple-darwin-cpu.tar.gz"
   target = "aarch64-apple-darwin"
+  accel  = "cpu"
+
+[[assets.subprocess]]
+  file   = "s1-mini-x86_64-apple-darwin-metal.tar.gz"
+  target = "x86_64-apple-darwin"
+  accel  = "metal"
+
+[[assets.subprocess]]
+  file   = "s1-mini-x86_64-apple-darwin-cpu.tar.gz"
+  target = "x86_64-apple-darwin"
   accel  = "cpu"
 
   # The three axes of the control line S1-mini is steered with. Each is a
@@ -163,12 +186,12 @@
   primary_language     = "en"
   supported_languages  = ["en"]
   supported_devices    = ["cpu", "gpu"]
-  # The weights dequantized to f16 on a GPU, 1.5 GB with the output head that
-  # the GGUF stores apart from the embedding, plus the key/value caches and
-  # the kernels' scratch for a 1k-token prompt: 2.2 GiB on CUDA, 1.9 on
-  # Vulkan, measured on an RTX 3090. A first load's tuning peaks near 4 GiB
-  # for a moment.
-  estimated_vram_bytes = 2684354560
+  # On a GPU the GGUF's Q4_K and Q6_K blocks stay as they are, about 0.5 GB,
+  # beside a key/value cache sized for 2048 positions. The process's peak
+  # while serving, measured on an AMD BC-250 (Vulkan) after a first load:
+  # 1.36 GiB; plus 10%, rounded up to 0.1 GiB. A first load's tuning peaks
+  # higher for a few seconds (2.94 GiB there).
+  estimated_vram_bytes = 1610612736
   prepare_files        = [
     "models/s1-mini-q4_k_m/config.json",
     "models/s1-mini-q4_k_m/tokenizer.json",

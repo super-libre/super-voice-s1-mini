@@ -14,6 +14,8 @@
 //! are row-major (see [`crate::qwen3::linear_config`]), and the linear weights
 //! are transposed as they are dequantized.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,6 +26,7 @@ use burn_store::bridge;
 use burn_store::burn_pack::{Error as PackError, Tensor as PackTensor};
 
 use crate::gguf::{self, Dense, Gguf, TensorInfo};
+use crate::qwen3::kquant::{self, BlockKind, BlockSource};
 
 /// What a tensor is to the module that takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +72,8 @@ fn param_path(name: &str) -> Option<(String, Role)> {
 
 /// Every tensor of `gguf`, named by the parameter it fills, to be dequantized
 /// into `dtype` when it is applied. `read` counts the file's bytes as each
-/// tensor's are read.
+/// tensor's are read. With `blocks`, the matrices and the embedding are left
+/// out: the model took them as blocks from a [`GgufBlocks`] when it was built.
 ///
 /// A tensor this port has no parameter for keeps its GGUF name, which no
 /// parameter has, so the store reports it unused and [`check`] refuses it.
@@ -81,18 +85,21 @@ pub fn tensors(
     gguf: &Arc<Gguf>,
     layout: LinearLayout,
     dtype: DType,
+    blocks: bool,
     read: &Arc<AtomicU64>,
 ) -> Vec<PackTensor> {
     let mut tensors: Vec<PackTensor> = gguf
         .tensors
         .iter()
-        .map(|info| {
+        .filter_map(|info| {
             let (path, role) = param_path(&info.name).unwrap_or((info.name.clone(), Role::Vector));
-            deferred(gguf, info, path, role, layout, dtype, read)
+            (!blocks || role == Role::Vector)
+                .then(|| deferred(gguf, info, path, role, layout, dtype, read))
         })
         .collect();
     let has_head = gguf.tensors.iter().any(|t| t.name == "output.weight");
-    if !has_head
+    if !blocks
+        && !has_head
         && let Some(embedding) = gguf.tensors.iter().find(|t| t.name == "token_embd.weight")
     {
         tensors.push(deferred(
@@ -181,6 +188,124 @@ fn transposed<E: Dense>(values: &[E], rows: usize, cols: usize) -> Vec<E> {
     out
 }
 
+/// The GGUF's matrices as k-quant blocks, read and repacked as the model
+/// asks for each. A checkpoint without an output head of its own gives the
+/// embedding's blocks for it.
+///
+/// A tensor that cannot be read is recorded and stands in as zeros, and
+/// [`Self::finish`] reports it: building the model cannot fail halfway.
+pub struct GgufBlocks<'a> {
+    gguf: &'a Gguf,
+    read: &'a AtomicU64,
+    taken: RefCell<HashSet<String>>,
+    error: RefCell<Option<String>>,
+}
+
+impl<'a> GgufBlocks<'a> {
+    pub fn new(gguf: &'a Gguf, read: &'a AtomicU64) -> Self {
+        Self {
+            gguf,
+            read,
+            taken: RefCell::default(),
+            error: RefCell::default(),
+        }
+    }
+
+    fn try_blocks(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<u32>, String> {
+        // Errors name the parameter, as the store's do for the dense load.
+        let path = param_path(name).map_or_else(|| name.to_string(), |(path, _)| path);
+        let find = |name: &str| self.gguf.tensors.iter().find(|t| t.name == name);
+        let info = find(name)
+            .or_else(|| {
+                (name == "output.weight")
+                    .then(|| find("token_embd.weight"))
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                format!("1 parameters were not found in the checkpoint, e.g. [{path:?}]")
+            })?;
+        if info.shape != [rows, cols] {
+            return Err(format!(
+                "{path} is {:?} in the checkpoint, where the model takes [{rows}, {cols}]",
+                info.shape
+            ));
+        }
+        let bytes = self
+            .gguf
+            .read(info)
+            .map_err(|e| format!("reading {}: {e}", info.name))?;
+        // The tied head reads the embedding's bytes a second time.
+        if self.taken.borrow_mut().insert(info.name.clone()) {
+            self.read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        let (_, words) =
+            kquant::repack(info.kind, &bytes).map_err(|e| format!("{}: {e}", info.name))?;
+        Ok(words)
+    }
+
+    /// Whether every matrix and the embedding of the file were taken, and
+    /// none failed to load.
+    ///
+    /// # Errors
+    /// The first tensor that could not be taken, or the matrices the model
+    /// did not ask for: a checkpoint carrying weights this port never reads.
+    pub fn finish(&self) -> Result<(), String> {
+        if let Some(error) = self.error.borrow_mut().take() {
+            return Err(error);
+        }
+        let taken = self.taken.borrow();
+        let left: Vec<String> = self
+            .gguf
+            .tensors
+            .iter()
+            .filter(|t| !taken.contains(&t.name))
+            .filter_map(|t| param_path(&t.name).filter(|(_, role)| *role != Role::Vector))
+            .map(|(path, _)| path)
+            .collect();
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} tensors of the checkpoint belong to no parameter, e.g. {:?}",
+                left.len(),
+                &left[..left.len().min(5)]
+            ))
+        }
+    }
+}
+
+impl BlockSource for GgufBlocks<'_> {
+    fn blocks(&self, name: &str, rows: usize, cols: usize) -> TensorData {
+        let words = self.try_blocks(name, rows, cols).unwrap_or_else(|e| {
+            self.error.borrow_mut().get_or_insert(e);
+            vec![0; rows * cols / gguf::QK_K * BlockKind::Q4K.words()]
+        });
+        let len = words.len();
+        TensorData::new(words, [len])
+    }
+}
+
+/// Zero blocks in S1-mini's layout: Q6_K for the value and down projections
+/// and the head, Q4_K for the rest. Llama.cpp's Q4_K_M gives Q6_K to only half
+/// of the value and down projections; a model of zeros compiles the kernels
+/// of both kinds either way.
+pub struct ZeroBlocks;
+
+impl BlockSource for ZeroBlocks {
+    fn blocks(&self, name: &str, rows: usize, cols: usize) -> TensorData {
+        let kind = if ["attn_v", "ffn_down", "output"]
+            .iter()
+            .any(|t| name.contains(t))
+        {
+            BlockKind::Q6K
+        } else {
+            BlockKind::Q4K
+        };
+        let len = rows * cols / gguf::QK_K * kind.words();
+        TensorData::new(vec![0u32; len], [len])
+    }
+}
+
 /// Refuse a load that left any parameter unfilled, or any tensor of the file
 /// unused. A checkpoint carrying weights this port never reads is one it does
 /// not implement, and running it anyway would be quietly wrong.
@@ -192,8 +317,14 @@ pub fn check(result: &ApplyResult) -> Result<(), String> {
         let errors: Vec<String> = result.errors.iter().map(ToString::to_string).collect();
         return Err(errors.join(", "));
     }
-    if !result.missing.is_empty() {
-        let missing: Vec<&str> = result.missing.iter().map(|(p, _)| p.as_str()).collect();
+    // Blocks are taken from the file as the model is built, never applied.
+    let missing: Vec<&str> = result
+        .missing
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| !p.ends_with(".blocks"))
+        .collect();
+    if !missing.is_empty() {
         return Err(format!(
             "{} parameters were not found in the checkpoint, e.g. {:?}",
             missing.len(),

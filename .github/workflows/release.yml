@@ -87,8 +87,10 @@ jobs:
               image: "",
             }
 
-          # CPU on ARM Linux, built natively on GitHub's 22.04 ARM runner for
-          # the same glibc as the x86_64 builds.
+          # ARM Linux, built natively on GitHub's 22.04 ARM runner for the
+          # same glibc as the x86_64 builds: the CPU, and Vulkan for the ARM
+          # boards and laptops whose GPU has a Vulkan driver. No SDK is needed
+          # to build: the loader is found at runtime.
           - {
               os: ubuntu-22.04-arm,
               target: aarch64-unknown-linux-gnu,
@@ -96,11 +98,20 @@ jobs:
               features: flex,
               image: "",
             }
+          - {
+              os: ubuntu-22.04-arm,
+              target: aarch64-unknown-linux-gnu,
+              suffix: vulkan,
+              features: vulkan,
+              image: "",
+            }
 
-          # Apple Silicon: Metal, and the CPU for a user who picks it. Nothing
-          # to install: wgpu reaches Metal through the system framework, and
-          # CubeCL compiles its kernels to MSL at runtime, so as with CUDA
-          # there is no per-GPU axis.
+          # macOS: Metal, and the CPU for a user who picks it, for Apple
+          # Silicon and for Intel Macs, both built on the Apple Silicon runner:
+          # Xcode's SDK builds for either architecture. Nothing to install:
+          # wgpu reaches Metal through the system framework, and CubeCL
+          # compiles its kernels to MSL at runtime, so as with CUDA there is no
+          # per-GPU axis.
           - {
               os: macos-latest,
               target: aarch64-apple-darwin,
@@ -111,6 +122,20 @@ jobs:
           - {
               os: macos-latest,
               target: aarch64-apple-darwin,
+              suffix: cpu,
+              features: flex,
+              image: "",
+            }
+          - {
+              os: macos-latest,
+              target: x86_64-apple-darwin,
+              suffix: metal,
+              features: metal,
+              image: "",
+            }
+          - {
+              os: macos-latest,
+              target: x86_64-apple-darwin,
               suffix: cpu,
               features: flex,
               image: "",
