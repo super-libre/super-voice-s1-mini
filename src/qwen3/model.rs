@@ -8,17 +8,30 @@
 //! Decoding a token is one pass of the decoder on one row, a few hundred small
 //! kernels, and launching them one at a time is most of what it costs on a
 //! GPU. So the step is captured as a graph and replayed: the token and its
-//! position are read from device buffers the host rewrites in place, the
-//! key/value caches are preallocated and written at the position the buffer
-//! holds, and the step ends by writing its greedy choice back into the token
-//! buffer — so the host's only round trip per token is reading that choice to
-//! see whether it ended the turn. On a device without graph support the same
+//! position are read from a device buffer the host rewrites in place, and the
+//! key/value cache is preallocated so that the step's shapes do not change
+//! with the position.
+//!
+//! The captured step only reads the cache. Burn writes nothing in place while
+//! it captures, so a step that stored its keys and values would store them in
+//! a buffer of its own, and every replay would read the cache as it was at the
+//! capture. The step returns them instead, with its greedy choice, and the host
+//! stores them at the token's position after each replay, one write outside
+//! the graph that lands in place. On a device without graph support the same
 //! closure simply runs again.
+//!
+//! The host reads each choice back, to see whether it ended the turn, but the
+//! device does not wait for that round trip: the choice is copied into the next
+//! step's inputs on the device, and that step is queued before the host has
+//! the choice. A step queued after the one that ended the turn is wasted and,
+//! once the warm-up has captured every window, leaves nothing behind but keys
+//! and values past the request's end, which nothing reads. See
+//! [`Qwen3::generate`].
 //!
 //! Every shape here is bucketed, because CubeCL compiles and tunes per shape:
 //! the prompt is padded at its end to a power of two for the prefill, and a
-//! step attends over a power-of-two window of the caches — one captured step
-//! per window, all sharing the same caches. See [`Decoder`].
+//! step attends over a power-of-two window of the cache: one captured step per
+//! window, all reading the same cache. See [`Decoder`].
 //!
 //! Taken from the Qwen ASR backend's `src/qwen3/model.rs`, with the audio
 //! tower and the splice of its output into the prompt taken out.
@@ -28,39 +41,56 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use burn::module::{ModuleMapper, Param};
-use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::prelude::*;
 use burn::tensor::{DType, Graph, capture, f16};
+use burn_std::RuntimeKind;
 use burn_store::ModuleSnapshot;
 
 use crate::gguf::Gguf;
 use crate::qwen3::config::TextConfig;
+use crate::qwen3::kquant::{QEmbedding, QLinear, Weights};
 use crate::qwen3::transformer::{Transformer, TransformerState};
-use crate::qwen3::{checkpoint, linear_config, linear_layout};
+use crate::qwen3::{Kernels, checkpoint, keeps_blocks, linear_config, linear_layout};
 
 /// The module tree the checkpoint's tensors are applied to, by the paths
 /// [`checkpoint`] names them with.
 #[derive(Module, Debug)]
 struct Model {
-    embed_tokens: Embedding,
+    embed_tokens: QEmbedding,
     transformer: Transformer,
-    lm_head: Linear,
+    lm_head: QLinear,
 }
 
 impl Model {
-    fn init(cfg: &TextConfig, device: &Device) -> Self {
+    /// The tree `cfg` describes, its projections, embedding and head kept as
+    /// `weights` says and its decoder running `kernels`; a table of blocks
+    /// unpacks into `dtype`.
+    fn init(
+        cfg: &TextConfig,
+        weights: Weights<'_>,
+        kernels: Kernels,
+        dtype: DType,
+        device: &Device,
+    ) -> Self {
+        let head = linear_config(cfg.hidden_size, cfg.vocab_size, device).with_bias(false);
         Self {
-            embed_tokens: EmbeddingConfig::new(cfg.vocab_size, cfg.hidden_size).init(device),
-            transformer: Transformer::init(cfg, device),
-            lm_head: linear_config(cfg.hidden_size, cfg.vocab_size, device)
-                .with_bias(false)
-                .init(device),
+            embed_tokens: QEmbedding::init(
+                cfg.vocab_size,
+                cfg.hidden_size,
+                "token_embd.weight",
+                weights,
+                dtype,
+                device,
+            ),
+            transformer: Transformer::init(cfg, weights, kernels, device),
+            lm_head: QLinear::init(&head, "output.weight", weights, device),
         }
     }
 }
@@ -85,32 +115,38 @@ impl ModuleMapper for Zeros {
     }
 }
 
-/// What the captured decode steps read and write besides the model, shared by
-/// all of them.
+/// What the captured decode steps read besides the model, shared by all of
+/// them and by the host, which writes both between replays.
 struct StepState {
     transformer: TransformerState,
-    /// The token a step feeds, (1, 1), overwritten by the step with the token
-    /// it chooses.
-    token: Tensor<2, Int>,
-    /// The position of that token, (1).
-    pos: Tensor<1, Int>,
+    /// The token a step feeds and its position, (2).
+    inputs: Tensor<1, Int>,
 }
 
+/// What a decode step returns: the token it chose, (1), and the keys and
+/// values of the token it fed, for the host to store.
+type StepOutput = (Tensor<1, Int>, Tensor<4>);
+
 /// A captured decode step.
-type Step = Graph<Tensor<1, Int>, Box<dyn FnMut() -> Tensor<1, Int>>>;
+type Step = Graph<StepOutput, Box<dyn FnMut() -> StepOutput>>;
 
 /// The decode steps: one captured per attention window, all over the same
-/// caches.
+/// cache.
 ///
 /// A step's shape is fixed by the window it attends over, not by the
-/// position it writes, so a handful of windows — powers of two from
-/// [`MIN_WINDOW`] — serve every position, and the warm-up compiles and tunes
-/// each of them before the first request. The caches are sized for the
-/// largest window used so far and grow, rarely, by doubling; a grown cache has
-/// moved, and every step captured over the old one is captured again, lazily.
+/// position it feeds, so a handful of windows — powers of two from
+/// [`MIN_WINDOW`] — serve every position, and the warm-up compiles, tunes and
+/// captures each of them before the first request. The warm-up sizes the
+/// cache for the largest window up front ([`Qwen3::reserve`]: 2048 positions
+/// for S1-mini's requests); past that it grows by doubling, which no request
+/// reaches today. A grown cache has moved, and every step captured over the
+/// old one is captured again, lazily.
 struct Decoder {
     state: Rc<RefCell<StepState>>,
     steps: HashMap<usize, Step>,
+    /// How many steps were captured, recaptures included.
+    #[cfg(test)]
+    captures: usize,
 }
 
 /// The smallest attention window a decode step uses.
@@ -155,13 +191,7 @@ impl std::fmt::Debug for Qwen3 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen3")
             .field("config", &self.config)
-            .field(
-                "decode_capacity",
-                &self
-                    .decoder
-                    .as_ref()
-                    .map(|d| d.state.borrow().transformer.capacity()),
-            )
+            .field("decode_capacity", &self.decode_capacity())
             .field("device", &self.device)
             .field("dtype", &self.dtype)
             .finish_non_exhaustive()
@@ -169,9 +199,11 @@ impl std::fmt::Debug for Qwen3 {
 }
 
 impl Qwen3 {
-    /// Builds the model `config` describes from the tensors of `gguf`,
-    /// dequantized into `dtype`. `read` counts the file's bytes as they are
-    /// read.
+    /// Builds the model `config` describes from the tensors of `gguf`. On a
+    /// GPU its projections, embedding and head stay Q4_K and Q6_K blocks (see
+    /// [`crate::qwen3::kquant`]) and the rest is dequantized into `dtype`; on
+    /// the CPU every tensor is dequantized. `read` counts the file's bytes as
+    /// they are read.
     ///
     /// # Errors
     /// If the configuration describes a model this port does not implement,
@@ -184,6 +216,21 @@ impl Qwen3 {
         device: &Device,
         read: &Arc<AtomicU64>,
     ) -> Result<Self, String> {
+        let blocks = keeps_blocks(device);
+        Self::load_as(config, gguf, dtype, device, read, blocks, Kernels::Fused)
+    }
+
+    /// [`Self::load`], with the matrices kept as blocks or not, and running
+    /// `kernels`.
+    fn load_as(
+        config: &TextConfig,
+        gguf: &Arc<Gguf>,
+        dtype: DType,
+        device: &Device,
+        read: &Arc<AtomicU64>,
+        blocks: bool,
+        kernels: Kernels,
+    ) -> Result<Self, String> {
         config.validate()?;
         if let Some(architecture) = &gguf.architecture
             && architecture != "qwen3"
@@ -195,8 +242,17 @@ impl Qwen3 {
         // the activations, and those pools keep whatever the worst moment of
         // a workload asked for.
         let model = device.memory_persistent_allocations((), |()| {
-            let mut model = Model::init(config, device);
-            let tensors = checkpoint::tensors(gguf, linear_layout(device), dtype, read);
+            let source = checkpoint::GgufBlocks::new(gguf, read);
+            let weights = if blocks {
+                Weights::Blocks(&source)
+            } else {
+                Weights::Dense
+            };
+            let mut model = Model::init(config, weights, kernels, dtype, device);
+            if blocks {
+                source.finish()?;
+            }
+            let tensors = checkpoint::tensors(gguf, linear_layout(device), dtype, blocks, read);
             let result = model.apply(tensors, None, None, false);
             checkpoint::check(&result).map(|()| model)
         })?;
@@ -212,11 +268,18 @@ impl Qwen3 {
     /// If the configuration describes a model this port does not implement.
     pub fn zeroed(config: &TextConfig, dtype: DType, device: &Device) -> Result<Self, String> {
         config.validate()?;
-        let model = Model::init(config, device).map(&mut Zeros { dtype });
+        let weights = if keeps_blocks(device) {
+            Weights::Blocks(&checkpoint::ZeroBlocks)
+        } else {
+            Weights::Dense
+        };
+        let model =
+            Model::init(config, weights, Kernels::Fused, dtype, device).map(&mut Zeros { dtype });
         Ok(Self::assemble(model, config, dtype, device))
     }
 
-    fn assemble(model: Model, config: &TextConfig, dtype: DType, device: &Device) -> Self {
+    fn assemble(mut model: Model, config: &TextConfig, dtype: DType, device: &Device) -> Self {
+        model.transformer.pack();
         Self {
             model,
             decoder: None,
@@ -229,6 +292,14 @@ impl Qwen3 {
     /// The device the model runs on.
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// The positions the decode's cache holds, once a request or
+    /// [`Self::reserve`] has made one.
+    fn decode_capacity(&self) -> Option<usize> {
+        self.decoder
+            .as_ref()
+            .map(|d| d.state.borrow().transformer.capacity())
     }
 
     fn embed(&self, ids: &[u32]) -> Tensor<3> {
@@ -272,29 +343,29 @@ impl Qwen3 {
 
         let first = {
             let decoder = self.decoder.as_ref().expect("just ensured");
-            let state = &mut *decoder.state.borrow_mut();
+            let mut shared = decoder.state.borrow_mut();
+            let state = &mut shared.transformer;
             let mut last = None;
             for start in (0..padded).step_by(MAX_PREFILL_PIECE) {
                 let n = MAX_PREFILL_PIECE.min(padded - start);
                 let hidden = self.model.transformer.forward(
                     embeds.clone().narrow(1, start, n),
                     start,
-                    &mut state.transformer,
+                    state,
                 );
                 if (start..start + n).contains(&(len - 1)) {
                     last = Some(hidden.narrow(1, len - 1 - start, 1));
                 }
             }
             let last = last.expect("the last position lies in some piece");
-            let token = self.model.lm_head.forward(last).argmax(2).reshape([1, 1]);
-            state
-                .token
-                .inplace(|buffer| buffer.slice_assign([0..1, 0..1], token));
-            read_token(&state.token.clone().reshape([1]))
+            read_token(&self.model.lm_head.forward(last).argmax(2).reshape([1]))
         };
 
         let mut tokens = Vec::new();
         let mut token = first;
+        // The step already running at the next position, fed the choice the
+        // last one left on the device, and the choice it leaves there.
+        let mut ahead: Option<Tensor<1, Int>> = None;
         while !eos.contains(&token) {
             tokens.push(token);
             if on_token(token).is_break() || tokens.len() >= max_new_tokens {
@@ -302,7 +373,22 @@ impl Qwen3 {
             }
             // The token just chosen is fed at the position after the prompt
             // and every token before it.
-            token = self.step(len + tokens.len() - 1, token);
+            let pos = len + tokens.len() - 1;
+            let next = match ahead.take() {
+                Some(next) => next,
+                None => self.enqueue_step(pos, Fed::Host(token)),
+            };
+            // Read before the next step is queued: that step writes the same
+            // output buffer, and the copy runs in stream order.
+            let read = start_read(next.clone());
+            // The step after is queued before the host knows what this one
+            // chose, so the device never waits on the round trip. It is wasted
+            // when the choice ends the turn or the request is cancelled, and
+            // skipped when the cap ends the decode after this choice anyway.
+            if tokens.len() + 1 < max_new_tokens {
+                ahead = Some(self.enqueue_step(pos + 1, Fed::Device(next)));
+            }
+            token = finish_read(read);
         }
         tokens
     }
@@ -340,19 +426,25 @@ impl Qwen3 {
         chosen
     }
 
-    /// Makes sure the caches hold at least `needed` positions, growing them —
-    /// and dropping every captured step, which replays against the old ones —
-    /// when they do not. Returns whether they grew.
-    fn ensure_capacity(&mut self, needed: usize) -> bool {
+    /// Sizes the cache for `positions` up front, so that a request reaching
+    /// them never grows it. A grown cache leaves its old buffer in the memory
+    /// pool, which keeps it for the process.
+    pub fn reserve(&mut self, positions: usize) {
+        self.ensure_capacity(positions);
+    }
+
+    /// Makes sure the cache holds at least `needed` positions, growing it —
+    /// and dropping every captured step, which reads the old one — when it
+    /// does not.
+    fn ensure_capacity(&mut self, needed: usize) {
         let capacity = needed.next_power_of_two();
         match &mut self.decoder {
-            Some(decoder) if decoder.state.borrow().transformer.capacity() >= needed => false,
+            Some(decoder) if decoder.state.borrow().transformer.capacity() >= needed => {}
             Some(decoder) => {
-                // The steps replay against the old caches, so they go before
-                // the caches move.
+                // The steps replay against the old cache, so they go before it
+                // moves.
                 decoder.steps.clear();
                 decoder.state.borrow_mut().transformer.grow(capacity);
-                true
             }
             None => {
                 self.decoder = Some(Decoder {
@@ -363,93 +455,191 @@ impl Qwen3 {
                             self.dtype,
                             &self.device,
                         ),
-                        token: Tensor::zeros([1, 1], &self.device),
-                        pos: Tensor::zeros([1], &self.device),
+                        inputs: Tensor::zeros([2], &self.device),
                     })),
                     steps: HashMap::new(),
+                    #[cfg(test)]
+                    captures: 0,
                 });
-                true
             }
         }
     }
 
-    /// Captures the decode step attending over `window` positions.
-    fn capture_step(&self, state: &Rc<RefCell<StepState>>, window: usize) -> Step {
-        // The capture's warm-up runs write the cache at the position the
-        // buffer holds: the last one, which lies outside every smaller window,
-        // stays masked in its own until a request reaches it, and is
-        // overwritten before it is read.
-        {
-            let state = &mut *state.borrow_mut();
-            let last = state.transformer.capacity() - 1;
-            write_position(&mut state.pos, last, &self.device);
-        }
-        let model = self.model.clone();
-        let step_state = Rc::clone(state);
-        let mut run: Box<dyn FnMut() -> Tensor<1, Int>> = Box::new(move || {
-            let state = &mut *step_state.borrow_mut();
-            let xs = model.embed_tokens.forward(state.token.clone());
-            let hidden =
-                model
-                    .transformer
-                    .forward_at(xs, &state.pos, &mut state.transformer, window);
-            let next = model.lm_head.forward(hidden).argmax(2).reshape([1, 1]);
-            state
-                .token
-                .inplace(|buffer| buffer.slice_assign([0..1, 0..1], next.clone()));
-            next.reshape([1])
-        });
-        // Compiled and autotuned outside the capture: tuning allocates the
-        // buffers of every candidate it benchmarks, which a capture would keep.
-        let _ = run().into_data();
-        capture(&self.device, run)
+    /// Each captured step's window and how it replays: `None` as one
+    /// dispatch, or why it re-runs its closure instead.
+    #[cfg(all(
+        test,
+        any(
+            feature = "cuda",
+            feature = "rocm",
+            feature = "metal",
+            feature = "vulkan"
+        )
+    ))]
+    fn step_replays(&self) -> Vec<(usize, Option<String>)> {
+        let mut replays: Vec<_> = self
+            .decoder
+            .iter()
+            .flat_map(|decoder| &decoder.steps)
+            .map(|(&window, step)| (window, step.capture_error().map(|e| format!("{e:?}"))))
+            .collect();
+        replays.sort();
+        replays
     }
 
-    /// Feeds `token`, which the step buffer holds, at `pos` and returns the
-    /// next one.
-    fn step(&mut self, pos: usize, token: u32) -> u32 {
+    /// Queues the step that feeds `token` at `pos`, and returns the token it
+    /// chooses, on the device: an output of the captured step, which the next
+    /// step overwrites, so it is read, or fed, before that one is queued.
+    fn enqueue_step(&mut self, pos: usize, token: Fed) -> Tensor<1, Int> {
         let window = window_for(pos);
-        let mut disturbed = self.ensure_capacity(window);
-        let decoder = self.decoder.as_ref().expect("just ensured");
-        if !decoder.steps.contains_key(&window) {
-            let state = Rc::clone(&decoder.state);
-            let step = self.capture_step(&state, window);
-            let decoder = self.decoder.as_mut().expect("just ensured");
-            decoder.steps.insert(window, step);
-            disturbed = true;
-        }
+        self.ensure_capacity(window);
+        let pos = i64::try_from(pos).expect("a position fits in an i64");
+        let inputs = match token {
+            Fed::Host(token) => Tensor::<1, Int>::from_data([i64::from(token), pos], &self.device),
+            Fed::Device(token) => Tensor::cat(
+                vec![token, Tensor::<1, Int>::from_data([pos], &self.device)],
+                0,
+            ),
+        };
         let decoder = self.decoder.as_mut().expect("just ensured");
-        if disturbed {
-            // A capture's warm-up runs overwrote the token buffer with tokens
-            // of their own. The value comes from the host, where the caller
-            // already has it.
-            let token = Tensor::<2, Int>::from_data([[i64::from(token)]], &self.device);
-            decoder
-                .state
-                .borrow_mut()
-                .token
-                .inplace(|buffer| buffer.slice_assign([0..1, 0..1], token));
-        }
-        write_position(&mut decoder.state.borrow_mut().pos, pos, &self.device);
-        let step = decoder.steps.get_mut(&window).expect("just captured");
-        // Safety: every buffer the step reads or writes is kept alive by the
-        // shared state or by the modules its closure owns, the writes above
-        // and the read below go through the same device client and stream as
-        // the replay, and nothing else touches those buffers meanwhile.
-        let next = unsafe { step.replay() }.clone();
-        read_token(&next)
+        // In place: the buffer is what the captured steps read.
+        decoder
+            .state
+            .borrow_mut()
+            .inputs
+            .inplace(|buffer| buffer.slice_assign([0..2], inputs.clone()));
+        let (next, kv) = match decoder.steps.entry(window) {
+            // Safety: every buffer the step reads or writes is kept alive by
+            // the shared state, by the modules its closure owns or by the
+            // graph, the writes before and after go through the same device
+            // client and stream as the replay, and nothing else touches those
+            // buffers meanwhile.
+            Entry::Occupied(mut step) => unsafe { step.get_mut().replay() }.clone(),
+            // A capture ends by running the step once, on the inputs just
+            // written.
+            Entry::Vacant(slot) => {
+                #[cfg(test)]
+                {
+                    decoder.captures += 1;
+                }
+                slot.insert(capture_step(
+                    &self.model,
+                    &decoder.state,
+                    window,
+                    &self.device,
+                ))
+                .output()
+                .clone()
+            }
+        };
+        // Also in place, for the steps to read it at the next position. The
+        // position is read from this step's own inputs, not from the shared
+        // buffer, which the next step overwrites: a tensor written before a
+        // replay keeps its value through it, as CubeCL hands a replay none of
+        // the memory it gave out since the capture.
+        decoder
+            .state
+            .borrow_mut()
+            .transformer
+            .store(kv, inputs.narrow(0, 1, 1));
+        next
     }
 }
 
-/// Writes `pos` into the one-element `buffer` in place: the buffer is what the
-/// captured step reads its position from, so it must stay where it is.
-fn write_position(buffer: &mut Tensor<1, Int>, pos: usize, device: &Device) {
-    let pos = i64::try_from(pos).expect("a position fits in an i64");
-    let at = Tensor::<1, Int>::from_data([pos], device);
-    buffer.inplace(|buffer| buffer.slice_assign([0..1], at));
+/// The token a decode step is fed.
+// One lives at a time, for the call it is passed to.
+#[allow(clippy::large_enum_variant)]
+enum Fed {
+    /// Chosen by the host: the prefill's choice.
+    Host(u32),
+    /// The choice the previous step left on the device, (1).
+    Device(Tensor<1, Int>),
 }
 
-/// The one round trip of a decode step.
+/// Starts reading `token` now, in stream order: an ordinary read copies the
+/// bytes only once they are first looked at, after whatever was queued
+/// meanwhile, the next step included.
+fn start_read(
+    token: Tensor<1, Int>,
+) -> impl Future<Output = Result<TensorData, burn::tensor::ExecutionError>> {
+    // Eager reads are what a backend serving an async runtime does.
+    eager_reads(|| token.into_data_async())
+}
+
+/// Held while [`eager_reads`] has every read of the process declared eager:
+/// the kind is one process-wide switch, so two threads flipping it at once
+/// would interleave, one's restore ending the other's eager read early or
+/// leaving every read eager for good.
+static EAGER_READS: Mutex<()> = Mutex::new(());
+
+/// Runs `read` with the reads it starts declared eager, then puts back the
+/// kind it found, on a panic too.
+///
+/// A per-read way to ask for an eager read in Burn, an option on
+/// `into_data_async` or a method of its own, would replace this flip of a
+/// global.
+fn eager_reads<T>(read: impl FnOnce() -> T) -> T {
+    /// Restores the kind when dropped, before it releases the lock.
+    struct Restore {
+        kind: RuntimeKind,
+        _held: MutexGuard<'static, ()>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            burn_std::set_runtime_kind(self.kind);
+        }
+    }
+    // A thread that panicked holding the lock has already put the kind back.
+    let held = EAGER_READS.lock().unwrap_or_else(PoisonError::into_inner);
+    let _restore = Restore {
+        kind: burn_std::runtime_kind(),
+        _held: held,
+    };
+    burn_std::set_runtime_kind(RuntimeKind::Async);
+    read()
+}
+
+/// The token `read` was started on.
+fn finish_read(
+    read: impl Future<Output = Result<TensorData, burn::tensor::ExecutionError>>,
+) -> u32 {
+    let data = burn::tensor::read_sync(read).expect("the device reads back a token");
+    let value = data
+        .iter::<i64>()
+        .next()
+        .expect("a token tensor holds one value");
+    u32::try_from(value).expect("a token id is a vocabulary index")
+}
+
+/// Captures the decode step attending over `window` positions of the cache in
+/// `state`.
+fn capture_step(
+    model: &Model,
+    state: &Rc<RefCell<StepState>>,
+    window: usize,
+    device: &Device,
+) -> Step {
+    let model = model.clone();
+    let state = Rc::clone(state);
+    let mut run: Box<dyn FnMut() -> StepOutput> = Box::new(move || {
+        let state = &*state.borrow();
+        let token = state.inputs.clone().narrow(0, 0, 1).reshape([1, 1]);
+        let pos = state.inputs.clone().narrow(0, 1, 1);
+        let xs = model.embed_tokens.forward(token);
+        let (hidden, kv) = model
+            .transformer
+            .forward_at(xs, &pos, &state.transformer, window);
+        let next = model.lm_head.forward(hidden).argmax(2).reshape([1]);
+        (next, kv)
+    });
+    // Compiled and autotuned outside the capture: tuning allocates the buffers
+    // of every candidate it benchmarks, which a capture would keep. The step
+    // writes nothing, so running it is harmless.
+    let _ = run().0.into_data();
+    capture(device, run)
+}
+
+/// The token in `token`, (1), read back at once.
 fn read_token(token: &Tensor<1, Int>) -> u32 {
     let value = token
         .clone()
@@ -487,33 +677,40 @@ mod tests {
 
     const PROMPT: &[u32] = &[257, 115, 104, 105, 258, 97, 98];
 
-    /// The captured decode, and a decode far enough to grow its caches past
+    /// The bucketed decode, and a decode far enough to grow its caches past
     /// the first window, choose the tokens a plain step-by-step decode does.
     #[test]
-    fn the_captured_decode_matches_the_step_by_step_one() {
+    fn the_bucketed_decode_matches_the_plain_one() {
         let mut model = load(DType::F32);
         let steps = 300;
         let mut seen = Vec::new();
-        let captured = model.generate(PROMPT, steps, &[], |t| {
+        let bucketed = model.generate(PROMPT, steps, &[], |t| {
             seen.push(t);
             ControlFlow::Continue(())
         });
-        assert_eq!(captured.len(), steps);
-        assert_eq!(seen, captured);
+        assert_eq!(bucketed.len(), steps);
+        assert_eq!(seen, bucketed);
         // Noise, but not one token over and over: the comparisons below
         // would hold of that trivially.
-        let distinct: std::collections::HashSet<u32> = captured.iter().copied().collect();
-        assert!(distinct.len() > 10, "{captured:?}");
+        let distinct: std::collections::HashSet<u32> = bucketed.iter().copied().collect();
+        assert!(distinct.len() > 10, "{bucketed:?}");
         let plain = model.generate_plain(PROMPT, steps, &[]);
-        assert_eq!(plain, captured);
+        assert_eq!(plain, bucketed);
         assert!(format!("{model:?}").contains("decode_capacity"));
 
         // An ending token ends it, and is not returned.
-        let eos = captured[5];
-        let first = captured.iter().position(|&t| t == eos).unwrap();
+        let eos = bucketed[5];
+        let first = bucketed.iter().position(|&t| t == eos).unwrap();
         let ended = model.generate(PROMPT, steps, &[eos], |_| ControlFlow::Continue(()));
-        assert_eq!(ended[..], captured[..first]);
+        assert_eq!(ended[..], bucketed[..first]);
         assert_eq!(model.generate_plain(PROMPT, steps, &[eos]), ended);
+
+        // The step queued past the ending token changes nothing for the next
+        // request, and a cap ends the decode exactly where it says.
+        for cap in [1, 2, 3, 40] {
+            let capped = model.generate(PROMPT, cap, &[], |_| ControlFlow::Continue(()));
+            assert_eq!(capped[..], bucketed[..cap], "cap {cap}");
+        }
     }
 
     /// A prompt longer than the prefill runs at once goes through in pieces,
@@ -524,8 +721,8 @@ mod tests {
         let prompt: Vec<u32> = (0..MAX_PREFILL_PIECE + 40)
             .map(|i| u32::try_from(i % 250).unwrap())
             .collect();
-        let captured = model.generate(&prompt, 6, &[], |_| ControlFlow::Continue(()));
-        assert_eq!(model.generate_plain(&prompt, 6, &[]), captured);
+        let bucketed = model.generate(&prompt, 6, &[], |_| ControlFlow::Continue(()));
+        assert_eq!(model.generate_plain(&prompt, 6, &[]), bucketed);
     }
 
     #[test]
@@ -541,6 +738,224 @@ mod tests {
             }
         });
         assert_eq!(tokens.len(), 3);
+    }
+
+    /// The logits after one pass over `prompt`: through the matvec on a GPU
+    /// when `prompt` is one token, through the prefill's matmuls otherwise.
+    fn logits(model: &Qwen3, prompt: &[u32]) -> Vec<f32> {
+        let mut state =
+            TransformerState::new(&model.config, prompt.len(), model.dtype, &model.device);
+        let hidden = model
+            .model
+            .transformer
+            .forward(model.embed(prompt), 0, &mut state);
+        let last = hidden.narrow(1, prompt.len() - 1, 1);
+        model
+            .model
+            .lm_head
+            .forward(last)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap()
+    }
+
+    /// On a GPU, a model whose matrices stay blocks computes what the same
+    /// checkpoint dequantized computes: the prefill (a matmul over unpacked
+    /// rows) and the decode (the matvec kernel) both.
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
+    #[test]
+    fn blocks_compute_what_the_dequantized_weights_compute() {
+        let backend = fixture::backend();
+        let config: TextConfig = serde_json::from_value(fixture::config()).unwrap();
+        let gguf = Arc::new(Gguf::open(&backend.model_dir().join(fixture::GGUF)).unwrap());
+        let device = crate::qwen3::test_device();
+        let load = |blocks| {
+            let read = Arc::default();
+            Qwen3::load_as(
+                &config,
+                &gguf,
+                DType::F32,
+                &device,
+                &read,
+                blocks,
+                Kernels::Fused,
+            )
+            .unwrap()
+        };
+        let (dense, blocks) = (load(false), load(true));
+        // A prompt of one token decodes through the matvec, a longer one
+        // prefills through the unpacked matrices.
+        for prompt in [&PROMPT[..1], PROMPT] {
+            let (want, got) = (logits(&dense, prompt), logits(&blocks, prompt));
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4 * scale.max(1.0),
+                    "{} tokens, logit {i}: {g} {w}",
+                    prompt.len()
+                );
+            }
+        }
+    }
+
+    /// The fused kernels compute what the composed operations they replace
+    /// compute: the fused projections, the gated down projection, the
+    /// hidden norms' `rms_norm` and the head norms' `norm_rope`, in a decode's
+    /// one row and in a prefill. The CPU build runs the composed operations
+    /// either way, so this holds trivially there; it is a GPU's test.
+    #[test]
+    fn the_fused_kernels_compute_what_the_composed_ones_compute() {
+        let backend = fixture::backend();
+        let config: TextConfig = serde_json::from_value(fixture::config()).unwrap();
+        let gguf = Arc::new(Gguf::open(&backend.model_dir().join(fixture::GGUF)).unwrap());
+        let device = crate::qwen3::test_device();
+        let load = |kernels| {
+            let (read, blocks) = (Arc::default(), keeps_blocks(&device));
+            Qwen3::load_as(&config, &gguf, DType::F32, &device, &read, blocks, kernels).unwrap()
+        };
+        let (composed, fused) = (load(Kernels::Composed), load(Kernels::Fused));
+        for prompt in [&PROMPT[..1], PROMPT] {
+            let (want, got) = (logits(&composed, prompt), logits(&fused, prompt));
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4 * scale.max(1.0),
+                    "{} tokens, logit {i}: {g} {w}",
+                    prompt.len()
+                );
+            }
+        }
+    }
+
+    /// A request inside the positions [`Qwen3::reserve`] sized the cache for
+    /// neither grows it nor captures a step again, where the same request on
+    /// a cache it outgrows does both.
+    #[test]
+    fn a_request_inside_the_reserve_neither_grows_nor_recaptures() {
+        // From the first window into the second.
+        let steps = MIN_WINDOW + 40;
+        let request = |model: &mut Qwen3| {
+            model.generate(PROMPT, steps, &[], |_| ControlFlow::Continue(()));
+        };
+        let windows = |model: &Qwen3| {
+            let decoder = model.decoder.as_ref().expect("a decoder");
+            let mut windows: Vec<usize> = decoder.steps.keys().copied().collect();
+            windows.sort_unstable();
+            (windows, decoder.captures)
+        };
+
+        let mut reserved = load(DType::F32);
+        reserved.reserve(2 * MIN_WINDOW);
+        assert_eq!(reserved.decode_capacity(), Some(2 * MIN_WINDOW));
+        for _ in 0..2 {
+            request(&mut reserved);
+            assert_eq!(reserved.decode_capacity(), Some(2 * MIN_WINDOW));
+            // Each window captured once, by the first request.
+            assert_eq!(windows(&reserved), (vec![MIN_WINDOW, 2 * MIN_WINDOW], 2));
+        }
+
+        // Without the reserve, the first request grows the cache and drops
+        // the first window's step, which the next request captures again.
+        let mut grown = load(DType::F32);
+        request(&mut grown);
+        assert_eq!(grown.decode_capacity(), Some(2 * MIN_WINDOW));
+        assert_eq!(windows(&grown), (vec![2 * MIN_WINDOW], 2));
+        request(&mut grown);
+        assert_eq!(windows(&grown), (vec![MIN_WINDOW, 2 * MIN_WINDOW], 3));
+    }
+
+    /// A read started in stream order leaves the process's runtime kind as it
+    /// found it.
+    #[test]
+    fn a_read_restores_the_runtime_kind() {
+        let before = runtime_kind();
+        let token = Tensor::<1, Int>::from_data([7i64], &crate::qwen3::test_device());
+        assert_eq!(finish_read(start_read(token)), 7);
+        assert_eq!(runtime_kind(), before);
+    }
+
+    /// A panic while the reads are declared eager puts the kind back too, and
+    /// the lock it poisoned still serves the next read.
+    #[test]
+    fn a_panic_while_reading_restores_the_runtime_kind() {
+        let before = runtime_kind();
+        let panicked = std::panic::catch_unwind(|| {
+            eager_reads(|| {
+                assert_eq!(burn_std::runtime_kind(), RuntimeKind::Async);
+                panic!("a read failed");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(runtime_kind(), before);
+        let token = Tensor::<1, Int>::from_data([7i64], &crate::qwen3::test_device());
+        assert_eq!(finish_read(start_read(token)), 7);
+        assert_eq!(runtime_kind(), before);
+    }
+
+    /// The process's runtime kind, read while no read is flipping it.
+    fn runtime_kind() -> RuntimeKind {
+        let _held = EAGER_READS.lock().unwrap_or_else(PoisonError::into_inner);
+        burn_std::runtime_kind()
+    }
+
+    /// Prefill and decode times of the real checkpoint, dequantized and as
+    /// blocks: `S1_MINI_DIR=<model dir> cargo test --release -- --ignored
+    /// --nocapture prefill_and_decode_times`.
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan"
+    ))]
+    #[test]
+    #[ignore = "needs the real checkpoint and a GPU"]
+    fn prefill_and_decode_times() {
+        use std::time::Instant;
+        let dir = std::path::PathBuf::from(std::env::var("S1_MINI_DIR").unwrap());
+        let config: TextConfig =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let gguf = Arc::new(Gguf::open(&dir.join("s1-mini-q4_k_m.gguf")).unwrap());
+        let device = crate::qwen3::test_device();
+        for blocks in [false, true] {
+            let read = Arc::default();
+            let mut model = Qwen3::load_as(
+                &config,
+                &gguf,
+                DType::F16,
+                &device,
+                &read,
+                blocks,
+                Kernels::Fused,
+            )
+            .unwrap();
+            for len in [40u32, 100, 200, 400] {
+                let prompt: Vec<u32> = (0..len).map(|i| 1000 + i * 7).collect();
+                // Compiles and tunes everything both timings use.
+                model.generate(&prompt, 64, &[], |_| ControlFlow::Continue(()));
+                println!("steps: {:?}", model.step_replays());
+                let runs = 5;
+                let started = Instant::now();
+                for _ in 0..runs {
+                    model.generate(&prompt, 1, &[], |_| ControlFlow::Continue(()));
+                }
+                let prefill = started.elapsed() / runs;
+                let started = Instant::now();
+                for _ in 0..runs {
+                    model.generate(&prompt, 64, &[], |_| ControlFlow::Continue(()));
+                }
+                let total = started.elapsed() / runs;
+                println!(
+                    "blocks {blocks}: prefill of {len} tokens {prefill:.1?}, decode {:.2?} a token",
+                    total.saturating_sub(prefill) / 63
+                );
+            }
+        }
     }
 
     #[test]

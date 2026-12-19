@@ -10,7 +10,7 @@
   # selected model is named by it.
   source      = "github.com/jorge-menjivar/super-stt-s1-mini"
   name        = "S1-mini"
-  version     = "0.2.2"
+  version     = "0.3.0"
   kind        = "subprocess"
   entrypoint  = "super-voice-backend-s1-mini"
   contract    = "v4"
@@ -88,6 +88,19 @@
   target = "aarch64-unknown-linux-gnu"
   accel  = "cpu"
 
+  # The ARM boards and laptops whose GPU has a Vulkan driver (Mesa's
+  # Panfrost, Turnip and Asahi, among others). No CUDA or ROCm on ARM here.
+
+[[assets.subprocess]]
+  file       = "s1-mini-aarch64-unknown-linux-gnu-vulkan.tar.gz"
+  target     = "aarch64-unknown-linux-gnu"
+  accel      = "vulkan"
+  vulkan_api = "1.2"
+
+  # macOS. Metal is the GPU path on every Mac, Apple Silicon or an Intel
+  # one's AMD or Intel GPU, with the kernels compiled at runtime to the Metal
+  # Shading Language.
+
 [[assets.subprocess]]
   file   = "s1-mini-aarch64-apple-darwin-metal.tar.gz"
   target = "aarch64-apple-darwin"
@@ -96,6 +109,16 @@
 [[assets.subprocess]]
   file   = "s1-mini-aarch64-apple-darwin-cpu.tar.gz"
   target = "aarch64-apple-darwin"
+  accel  = "cpu"
+
+[[assets.subprocess]]
+  file   = "s1-mini-x86_64-apple-darwin-metal.tar.gz"
+  target = "x86_64-apple-darwin"
+  accel  = "metal"
+
+[[assets.subprocess]]
+  file   = "s1-mini-x86_64-apple-darwin-cpu.tar.gz"
+  target = "x86_64-apple-darwin"
   accel  = "cpu"
 
   # The three axes of the control line S1-mini is steered with. Each is a
@@ -137,8 +160,9 @@
   # a finished transcript, never over /v1/transcribe. Selected in the settings
   # app under Models → Post-processing.
   #
-  # Release v1 of the model, in the Q4_K_M build the model card recommends and
-  # measured its accuracy on. Pinned to the Hugging Face commits that
+  # Release v1 of the model, as the Q4_K_M GGUF the model card recommends and
+  # measured its accuracy on. The name carries no quantization, as no backend's
+  # does; the file keeps upstream's name. Pinned to the Hugging Face commits that
   # published it and to the bytes' SHA-256, so what the daemon downloads is
   # what was reviewed. The tokenizer and `config.json` are Qwen3's, shipped in
   # the model's own repo. The repo also carries an f16 conversion; it is the
@@ -150,7 +174,7 @@
   # GGUF downloads: `config.json` for the shapes, and the tokenizer.
 
 [[models]]
-  name                 = "s1-mini-q4_k_m"
+  name                 = "s1-mini"
   role                 = "post_processor"
   # The vocabulary of the user's dictation context, as an `x-stt-vocabulary`
   # header. The model has nowhere to read it, so the backend applies it around
@@ -163,19 +187,19 @@
   primary_language     = "en"
   supported_languages  = ["en"]
   supported_devices    = ["cpu", "gpu"]
-  # The weights dequantized to f16 on a GPU, 1.5 GB with the output head that
-  # the GGUF stores apart from the embedding, plus the key/value caches and
-  # the kernels' scratch for a 1k-token prompt: 2.2 GiB on CUDA, 1.9 on
-  # Vulkan, measured on an RTX 3090. A first load's tuning peaks near 4 GiB
-  # for a moment.
-  estimated_vram_bytes = 2684354560
+  # On a GPU the GGUF's Q4_K and Q6_K blocks stay as they are, about 0.5 GB,
+  # beside a key/value cache sized for 2048 positions. The process's peak
+  # while serving, measured on an AMD BC-250 (Vulkan) after a first load:
+  # 1.36 GiB; plus 10%, rounded up to 0.1 GiB. A first load's tuning peaks
+  # higher for a few seconds (2.94 GiB there).
+  estimated_vram_bytes = 1610612736
   prepare_files        = [
-    "models/s1-mini-q4_k_m/config.json",
-    "models/s1-mini-q4_k_m/tokenizer.json",
+    "models/s1-mini/config.json",
+    "models/s1-mini/tokenizer.json",
   ]
 
   files = [
-    { url = "https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c/s1-mini-q4_k_m.gguf", destination = "models/s1-mini-q4_k_m/s1-mini-q4_k_m.gguf", sha256 = "3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634" },
-    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/tokenizer.json", destination = "models/s1-mini-q4_k_m/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
-    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/config.json", destination = "models/s1-mini-q4_k_m/config.json", sha256 = "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd" },
+    { url = "https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c/s1-mini-q4_k_m.gguf", destination = "models/s1-mini/s1-mini-q4_k_m.gguf", sha256 = "3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634" },
+    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/tokenizer.json", destination = "models/s1-mini/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
+    { url = "https://huggingface.co/superwhisper/s1-mini/resolve/88f6b15896c73bbb13a3b596e0afe8ea0d5150b4/config.json", destination = "models/s1-mini/config.json", sha256 = "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd" },
   ]

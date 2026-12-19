@@ -137,8 +137,8 @@ impl AppState {
     /// Stop any request and free the model on its thread, so the device has
     /// nothing left to do when the process exits and the driver tears itself
     /// down. Gives up after [`SHUTDOWN_WAIT`], on a prepare or a load still
-    /// running.
-    async fn shut_down(&self) {
+    /// running, and answers whether the model thread was free.
+    async fn shut_down(&self) -> bool {
         self.cancel.store(true, Ordering::SeqCst);
         let released = self.model.run(|slot| {
             if let Some(engine) = slot.take() {
@@ -147,8 +147,37 @@ impl AppState {
         });
         if tokio::time::timeout(SHUTDOWN_WAIT, released).await.is_err() {
             log::warn!("the model thread is busy; exiting without freeing the model");
+            return false;
         }
+        true
     }
+}
+
+/// End the process now, skipping its exit's teardown, for a shutdown that
+/// found the model thread busy: a kernel build or a load cannot be stopped
+/// partway.
+///
+/// A normal exit first closes `CubeCL`'s device services, and waits up to
+/// 30 seconds for each runner to reach the close, which a runner compiling a
+/// batch of kernels does not until the batch ends. The work on it then fails
+/// against the closed service and panics, and the CUDA driver's own teardown
+/// runs under threads still using it: a cold CUDA load stopped mid-batch took
+/// 73 seconds to exit, panicking. `_exit` ends it as the daemon's `SIGKILL`
+/// would; what the kernel cache holds is already committed, entry by entry,
+/// and the next load goes on from it.
+fn exit_now() -> ! {
+    log::logger().flush();
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        // Safety: `_exit` takes any status and does not return; it runs no
+        // handler and touches no state of this process.
+        unsafe { _exit(0) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
 }
 
 /// How long a shutdown waits for the model thread.
@@ -194,6 +223,15 @@ fn cache_dir() -> PathBuf {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Asked by `just stage`, for the `build.json` it writes beside the binary.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--built-for")
+    {
+        println!("{}", engine::BUILT_FOR);
+        return Ok(());
+    }
+
     // CubeCL's ROCm compiler logs its whole IR after every pass at `info`,
     // and the daemon runs backends at `info`. So it starts at `warn`, which
     // `RUST_LOG` can still raise by naming it.
@@ -204,18 +242,18 @@ fn main() -> anyhow::Result<()> {
 
     // Before anything touches a device: the kernel cache's location is frozen
     // the first time CubeCL reads its configuration, and the driver's own
-    // cache the first time CUDA initializes.
+    // cache setting the first time CUDA initializes.
     let cache = cache_dir();
     if let Err(e) = std::fs::create_dir_all(&cache) {
         log::warn!("creating {}: {e}", cache.display());
     }
-    // The NVIDIA driver keeps its PTX-to-SASS translations under
-    // `$HOME/.nv`, read-only in the sandbox. Only when nothing chose a place:
-    // the daemon's own choice wins.
-    if std::env::var_os("CUDA_CACHE_PATH").is_none() {
+    // CubeCL keeps the machine code of every kernel in its own cache, so the
+    // NVIDIA driver's copy is never read back (`docs/cuda-driver-cache.md`).
+    // A value the environment already sets wins.
+    if cfg!(feature = "cuda") && std::env::var_os("CUDA_CACHE_DISABLE").is_none() {
         // Safety: no other thread exists yet — the runtime is built below, and
         // nothing before this line spawns one.
-        unsafe { std::env::set_var("CUDA_CACHE_PATH", cache.join("nv")) };
+        unsafe { std::env::set_var("CUDA_CACHE_DISABLE", "1") };
     }
     engine::configure_kernel_cache(&cache);
 
@@ -262,7 +300,9 @@ async fn serve(backend_dir: PathBuf) -> anyhow::Result<()> {
             _ = terminate.recv() => {
                 log::info!("SIGTERM; shutting down");
                 let _ = std::fs::remove_file(&socket);
-                state.shut_down().await;
+                if !state.shut_down().await {
+                    exit_now();
+                }
                 return Ok(());
             }
         };
@@ -572,7 +612,11 @@ async fn process(
             s2.cancel.store(false, Ordering::SeqCst);
             s2.in_flight.store(true, Ordering::SeqCst);
             let _idle = Idle(&s2.in_flight);
-            engine.normalize(&to_model, control, &s2.cancel)
+            let normalized = engine.normalize(&to_model, control, &s2.cancel);
+            // Released whether or not the request failed: a failed request's
+            // memory is just as dead.
+            engine.release_memory();
+            normalized
         })
         .await;
 
@@ -709,14 +753,14 @@ mod tests {
         {
             let mut st = state.status();
             st.state = LoadState::Ready;
-            st.model = Some("s1-mini-q4_k_m".to_string());
+            st.model = Some("s1-mini".to_string());
             st.device = Some("cuda".to_string());
             st.reason = Some("recovered".to_string());
         }
         let resp = router(state).oneshot(get("/v1/status")).await.unwrap();
         let v = json_body(resp).await;
         assert_eq!(v["state"], "ready");
-        assert_eq!(v["model"]["name"], "s1-mini-q4_k_m");
+        assert_eq!(v["model"]["name"], "s1-mini");
         assert_eq!(v["device"], "cuda");
         assert_eq!(v["reason"], "recovered");
     }
@@ -775,7 +819,7 @@ mod tests {
     #[tokio::test]
     async fn an_undeclared_model_is_invalid() {
         for route in ["/v1/load", "/v1/prepare"] {
-            for name in ["whisper-tiny", "../s1-mini-q4_k_m"] {
+            for name in ["whisper-tiny", "../s1-mini"] {
                 let state = test_state();
                 let resp = router(Arc::clone(&state))
                     .oneshot(post_json(route, &json!({ "name": name })))
@@ -793,7 +837,7 @@ mod tests {
         let state = test_state();
         state.status().state = LoadState::Loading;
         let resp = router(state)
-            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini-q4_k_m" })))
+            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini" })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -808,12 +852,12 @@ mod tests {
         let resp = router(Arc::clone(&state))
             .oneshot(post_json(
                 "/v1/load",
-                &json!({ "name": "s1-mini-q4_k_m", "device": "cpu" }),
+                &json!({ "name": "s1-mini", "device": "cpu" }),
             ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        assert_eq!(state.status().model.as_deref(), Some("s1-mini-q4_k_m"));
+        assert_eq!(state.status().model.as_deref(), Some("s1-mini"));
     }
 
     #[tokio::test]
@@ -823,7 +867,7 @@ mod tests {
         let resp = router(Arc::clone(&state))
             .oneshot(post_json(
                 "/v1/load",
-                &json!({ "name": "s1-mini-q4_k_m", "device": "cpu" }),
+                &json!({ "name": "s1-mini", "device": "cpu" }),
             ))
             .await
             .unwrap();
@@ -840,10 +884,7 @@ mod tests {
             let state = test_state();
             state.status().state = begun;
             let resp = router(state)
-                .oneshot(post_json(
-                    "/v1/prepare",
-                    &json!({ "name": "s1-mini-q4_k_m" }),
-                ))
+                .oneshot(post_json("/v1/prepare", &json!({ "name": "s1-mini" })))
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -857,10 +898,7 @@ mod tests {
             let state = test_state();
             state.status().state = begun;
             let resp = router(Arc::clone(&state))
-                .oneshot(post_json(
-                    "/v1/prepare",
-                    &json!({ "name": "s1-mini-q4_k_m" }),
-                ))
+                .oneshot(post_json("/v1/prepare", &json!({ "name": "s1-mini" })))
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::ACCEPTED);
@@ -876,15 +914,12 @@ mod tests {
     async fn a_prepare_without_its_files_goes_back_to_starting() {
         let state = test_state();
         let resp = router(Arc::clone(&state))
-            .oneshot(post_json(
-                "/v1/prepare",
-                &json!({ "name": "s1-mini-q4_k_m" }),
-            ))
+            .oneshot(post_json("/v1/prepare", &json!({ "name": "s1-mini" })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let ended = wait_for(&state, |now| !matches!(now, LoadState::Preparing)).await;
-        if Engine::kernels_built("s1-mini-q4_k_m") {
+        if Engine::kernels_built("s1-mini") {
             assert!(matches!(ended, LoadState::Prepared));
         } else {
             assert!(matches!(ended, LoadState::Starting));
@@ -910,12 +945,12 @@ mod tests {
         let preparing = Arc::clone(&state);
         assert!(state.model.submit(move |_| {
             held.recv().unwrap();
-            run_prepare(&preparing, "s1-mini-q4_k_m", None);
+            run_prepare(&preparing, "s1-mini", None);
         }));
         let app = router(Arc::clone(&state));
         let resp = app
             .clone()
-            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini-q4_k_m" })))
+            .oneshot(post_json("/v1/load", &json!({ "name": "s1-mini" })))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
@@ -1072,7 +1107,7 @@ mod tests {
     async fn a_shutdown_frees_the_model() {
         let backend = fixture::backend();
         let (_, state) = loaded(&backend).await;
-        state.shut_down().await;
+        assert!(state.shut_down().await);
         assert_eq!(state.model.run(|slot| slot.is_none()).await, Some(true));
     }
 

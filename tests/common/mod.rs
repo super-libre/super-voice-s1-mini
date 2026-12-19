@@ -19,7 +19,7 @@ use tokio::net::UnixStream;
 static SOCKET_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The model every request names, and the one the E2E test provisions.
-pub const MODEL: &str = "s1-mini-q4_k_m";
+pub const MODEL: &str = "s1-mini";
 
 pub struct Backend {
     child: Child,

@@ -14,8 +14,10 @@ repository's previous commit, `3d37855`, built for CUDA with
 
 ## The weights
 
-The backend still downloads the Q4_K_M GGUF and dequantizes it as it loads
-(`src/gguf.rs`), into f16 on a GPU and f32 on the CPU.
+The backend downloads the Q4_K_M GGUF. A GPU build keeps its Q4_K and Q6_K
+blocks and computes with them (`burn-kquant`, in the Burn fork, through
+`src/qwen3/kquant.rs`; below); the CPU build dequantizes them as it loads
+(`src/gguf.rs`), into f32.
 
 - **Bit for bit.** A throwaway program linking candle-core at the revision
   the candle backend pinned dequantized every tensor of the shipped file with
@@ -31,6 +33,115 @@ The backend still downloads the Q4_K_M GGUF and dequantizes it as it loads
   and would load through burn-store unchanged. The Q4_K_M is 484 MB, it is
   the build the published accuracy was measured on, and it is what installed
   backends already have; dequantizing it costs a second of the load.
+
+## Blocks on the GPU
+
+Measured on 2026-12-12 on the AMD BC-250 below, with the Vulkan build (RADV),
+over 1,000 rows of a held-out dictation set and against the same build
+dequantizing into f16.
+
+Every matrix of the file stays in its blocks: 168 Q4_K, the other 29
+(`output.weight` and half of `attn_v` and `ffn_down`) Q6_K. They load into
+u32 words, repacked so a block starts on a word: 38 words to a Q4_K block of
+256 values, 53 to a Q6_K one. Three kernels read them:
+
+- **A decode step** multiplies the one row of activations by the blocks
+  directly, sixteen output rows to a cube of 256 units, two to each 32.
+- **A prefill** unpacks each matrix into a temporary f16 copy and multiplies
+  by that, the same matmul it runs on dense weights; one matrix is unpacked
+  at a time.
+- **The embedding** unpacks only the rows of the prompt's tokens.
+
+`S1_MINI_WEIGHTS=dense` in the environment loads the dequantized f16 weights
+instead, on any GPU, to compare against them.
+
+The table below is from the build the blocks came in with (2026-12-12),
+before the decode step was captured and pipelined, the norms fused and the
+memory cleaned up after the warm-up. Its comparison of blocks against dense
+weights still stands; its absolute numbers do not.
+
+| 2026-12-12 build | f16, dequantized | blocks |
+|---|---:|---:|
+| GPU memory, idle | 2.06 GiB | 1.12 GiB |
+| GPU memory, peak during requests | 2.08 GiB | 1.14 GiB |
+| GPU memory, peak of a first load | 3.87 GiB | 3.00 GiB |
+| decode, a token | 23.3 ms | 20.6 ms |
+| prefill, 40 tokens | 96 ms | 98 ms |
+| prefill, 100 tokens | 102 ms | 99 ms |
+
+The current build, measured on 2026-12-15 (the decode step and the memory are
+below). Memory is the process's, after a load with a warm kernel cache; the
+times are `model::tests::prefill_and_decode_times`, two runs each.
+
+| 2026-12-15 build | f16, dequantized | blocks |
+|---|---:|---:|
+| GPU memory, idle | 1.71 GiB | 0.78 GiB |
+| GPU memory, peak during requests | 1.94 GiB | 1.01 GiB |
+| GPU memory, peak of a first load | 3.87 GiB | 2.94 GiB |
+| decode, a token, at 40 positions | 4.33–4.34 ms | 2.92–2.93 ms |
+| decode, a token, at 400 positions | 4.44 ms | 3.02 ms |
+| prefill, 40 tokens | 43 ms | 45–46 ms |
+| prefill, 400 tokens | 175–176 ms | 183 ms |
+
+- **Output.** In the 2026-12-12 build, 979 of 1,000 outputs were identical
+  to the dequantized build's, and the share that matched the reference
+  exactly was the same: 15.2% against 15.1%, and both repeated their own
+  outputs exactly from run to run. In the current one, 198 of the first 200
+  were, and 30 of each matched the reference exactly.
+- **Agreement.** The kernels unpack exactly what `src/gguf.rs` dequantizes,
+  and the decode step matches a dense matmul over the same values to 1e-3
+  (`burn-kquant`'s tests, and `kquant::tests` for `src/gguf.rs`); the whole
+  model's logits agree to 1e-4 of their range
+  (`model::tests`).
+
+## The decode step
+
+Measured on 2026-12-15 on the BC-250, Vulkan, over the first 200 rows of the
+held-out dictation set, after the load's warm-up.
+
+- **One dispatch a token.** A decode step is captured once per attention
+  window (256, 512, 1024 and 2048 positions) and replayed: the 28 layers'
+  kernels go to the GPU as one submission. Every captured step reads its
+  token and position from one shared input tensor (`StepState.inputs`).
+  Before each replay the host builds that step's own small input tensor, the
+  token and the position, and copies it into the shared one in place; the
+  step itself writes no input. Its keys and values are then stored in place
+  at the position read from that per-step tensor, not from the shared one,
+  which the next step's inputs overwrite.
+- **Replay safety.** This holds only with the CubeCL fork's wgpu
+  replay-memory fix: a replay is handed none of the memory the pool gave out
+  since its capture, so the per-step tensors written between replays keep
+  their values through them. Without it a replay may write over memory
+  handed out after its capture, such as a per-step tensor, and the decode
+  goes wrong with no error.
+- **Pipelined.** The next step is queued before the last one's token is read
+  back, so the GPU never waits for the CPU between tokens.
+- **Fused norms.** The hidden norms run as one kernel
+  (`burn_kquant::rms_norm`), and each head's query and key norms run with
+  their rotation in one more (`burn_kquant::norm_rope`). The plain
+  `RmsNorm::forward` took 3.3 ms a token where the fused one takes 3.0, and a
+  separate norm and rotation 3.9 ms.
+
+| | this build | before the synced stack |
+|---|---:|---:|
+| decode, a token | 3.0 ms | 3.1–3.5 ms |
+| prefill, 128 positions | 62 ms | 69 ms |
+| prefill, 512 positions | 188 ms | 224 ms |
+| 200 requests, total | 53.4 s | 57.7 s |
+| request, median | 0.147 s | 0.158 s |
+
+A short request takes the same time whatever came before it: 81 ms after
+short requests and after long ones alike.
+
+## Prefill attention
+
+Burn's fused attention kernel once slowed down by a factor of about 100 past
+128 keys on RADV (32 ms at 192 positions against 0.44 ms at 128, for 16 heads
+of 128 in f16), and a prefill ran a matmul, a softmax and a matmul past 128
+keys instead. cubek's attention no longer does: the prefill runs the fused
+kernel at every length (`transformer::Attention::forward`), and on the BC-250
+a 400-token prompt prefills in 0.18 s with the blocks, where the fused kernel
+took 2.6 s before and the matmuls 0.33 s.
 
 ## Precision
 
@@ -85,8 +196,9 @@ candle has no warm-up. Its kernels are PTX, which the NVIDIA driver
 translates on first use and caches under `$HOME/.nv`. With that cache off
 (`CUDA_CACHE_DISABLE=1`), its load took 7.5 s and its first request 6.5 s.
 The daemon's sandbox leaves `$HOME/.nv` read-only, so that is what candle paid
-there on every load. This backend points `CUDA_CACHE_PATH` into
-`SUPER_VOICE_BACKEND_CACHE_DIR`, beside CubeCL's own cache.
+there on every load. This backend's kernels are already machine code in
+CubeCL's own cache, so it turns the driver's cache off
+(`docs/cuda-driver-cache.md`).
 
 ### The CPU
 
@@ -107,6 +219,9 @@ candle's 1.3 s, but each token then takes 110–140 ms, against about 60 ms.
 
 ## Memory
 
+These were measured before the GPU builds kept the blocks (above), which
+nearly halved what they hold idle on the BC-250.
+
 GPU memory of the process, from `nvidia-smi`. Each Burn range has a later load
 at its low end and a first load at its high end; a first load leaves
 0.1 GiB more behind.
@@ -122,6 +237,30 @@ The dense f16 weights are 1.5 GB where candle held 0.5 GB of Q4_K. The
 key/value caches, sized for 2048 positions by the warm-up, take 235 MB more. A
 first load's peak is CubeCL tuning: it allocates the buffers of every
 candidate it benchmarks.
+
+The load ends with a cleanup of the GPU's memory pools
+(`Engine::load_tracked`), which hands back what the warm-up's prefills and
+steps held and, on a first load, the buffers autotune benchmarked. And the
+warm-up sizes the key/value caches for 2048 positions before its first
+prompt (`Qwen3::reserve`), so they never grow and leave a smaller buffer
+behind. With the blocks on the BC-250 (2026-12-15), the process's memory:
+
+| | before | cleanup | cleanup and pre-sizing |
+|---|---:|---:|---:|
+| idle after a load | 1.24 GiB | 1.00 GiB | 0.78 GiB |
+| peak during requests | 1.24 GiB | 1.23 GiB | 1.01 GiB |
+| idle after a first load | 1.60 GiB | 0.85 GiB | 0.84–1.09 GiB |
+| peak of a first load | 2.72 GiB | 2.72 GiB | 2.94 GiB |
+
+- **The cleanup** takes a first load's idle memory from about 1.6 to
+  0.85 GiB. The requests grow the pools back by about 230 MB, which they then
+  keep, so after a warm load it saves little while serving (1.23 against
+  1.24 GiB).
+- **The pre-sizing** saves 0.22 GiB idle and while serving, at the same
+  speed. It costs as much on a first load's peak, 2.94 GiB against 2.72,
+  which comes in its first 2–7 s, likely because the 2048-position cache is
+  allocated while the load's temporary buffers are still held.
+- **A first load's idle memory** varies by 0.25 GiB from one run to the next.
 
 On the CPU the process holds 3.1 GiB, the f32 weights, and peaks at 3.8 GiB
 while it loads. candle's CPU build held 1.1–1.2 GiB.

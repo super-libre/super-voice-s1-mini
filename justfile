@@ -19,12 +19,13 @@
 default: build-release
 
 # Remove everything this repo's recipes generate: the cargo target dir, the
-# binary staged into the repo root by `just stage`, and the coverage artifacts.
-# All are gitignored and all are one recipe away from coming back.
-[doc("Remove the target dir, the staged binary, and coverage output")]
+# binary staged into the repo root by `just stage` with its `build.json`, and the
+# coverage artifacts. All are gitignored and all are one recipe away from coming
+# back.
+[doc("Remove the target dir, the staged binary and its build.json, and coverage output")]
 clean:
     cargo clean
-    rm -f super-voice-backend-s1-mini lcov.info
+    rm -f super-voice-backend-s1-mini build.json lcov.info
 
 # Compiles with debug profile. Usage: just build-debug [args]
 build-debug *args:
@@ -57,14 +58,30 @@ build-metal *args:
     cargo build --release --locked --no-default-features --features metal {{ args }}
 
 # Build, then copy the binary to the entrypoint name `backend.toml` declares, so
-# this directory can be installed with the daemon's Import-from-dir path. Cargo
-# already names the artifact that, and the release workflow tarballs it under
-# the same name, so a local install and a published one stage the same bytes
-# under the same name. Usage: just stage [--no-default-features --features cuda]
-[doc("Build and stage the binary for Import-from-dir. Usage: just stage [--no-default-features --features cuda]")]
+# this directory can be installed in Super Voice with "Install manually" > "Local
+# folder". Cargo already names the artifact that, and the release workflow
+# tarballs it under the same name, so a local install and a published one stage
+# the same bytes under the same name.
+#
+# `build.json` goes beside it and says which of the manifest's accelerators this
+# build has. Super Voice reads it when the directory is installed; without it, it
+# cannot tell, and keeps whichever accelerator was selected before. The staged
+# binary names its own accelerator, so the two cannot disagree. A CUDA build's
+# has no `cuda_major`: the binary does not know it, and the file may leave it
+# out. The old file goes first, so a stage that fails leaves none.
+# Usage: just stage [--no-default-features --features cuda]
+[doc("Build and stage the binary and its build.json for a Local folder install. Usage: just stage [--no-default-features --features cuda]")]
 stage *args: (build-release args)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -f build.json
     cp target/release/super-voice-backend-s1-mini super-voice-backend-s1-mini
-    @echo "staged super-voice-backend-s1-mini — this directory is now installable with Import from dir"
+    accel="$(./super-voice-backend-s1-mini --built-for)"
+    target="$(rustc --print host-tuple)"
+    : "${accel:?the staged binary named no accelerator}" "${target:?rustc named no host target}"
+    trap 'rm -f build.json' ERR
+    printf '{ "target": "%s", "accel": "%s" }\n' "$target" "$accel" > build.json
+    echo "staged super-voice-backend-s1-mini ($accel) — install this directory in Super Voice with Install manually > Local folder"
 
 # Runs a clippy check — mirrors super-voice's lint. Default features lint the
 # flex build, which compiles every line of the backend's own code but the
@@ -99,14 +116,14 @@ test *args:
 fetch-model:
     #!/usr/bin/env bash
     set -euo pipefail
-    grep -o 'url = "[^"]*", destination = "models/s1-mini-q4_k_m/[^"]*"' backend.toml |
+    grep -o 'url = "[^"]*", destination = "models/s1-mini/[^"]*"' backend.toml |
     while read -r line; do
         url=$(echo "$line" | sed 's/url = "\([^"]*\)".*/\1/')
         dest="target/test-backend/$(echo "$line" | sed 's/.*destination = "\([^"]*\)"/\1/')"
         mkdir -p "$(dirname "$dest")"
         [ -f "$dest" ] || curl -fL --retry 3 -o "$dest" "$url"
     done
-    echo "s1-mini-q4_k_m in target/test-backend/models/s1-mini-q4_k_m"
+    echo "s1-mini in target/test-backend/models/s1-mini"
 
 # Run the gated real-model test against the files `fetch-model` provisions,
 # on whatever accelerator the args name:

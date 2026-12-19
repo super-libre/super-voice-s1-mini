@@ -1,0 +1,67 @@
+Super Voice — S1-mini backend
+Copyright (C) 2026 Jorge Menjivar <jorge@menjivar.ai>
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 3. See LICENSE for the full text.
+
+This backend derives from the third-party work below. Nothing in this list is
+redistributed in this repository or in its release archives: the inference
+framework is compiled in from pinned dependencies, and the model is downloaded
+by the Super Voice daemon on the user's machine.
+
+
+## Burn — MIT / Apache-2.0
+
+Copyright (c) 2022 Nathaniel Simard & Burn Framework Contributors.
+https://github.com/tracel-ai/burn
+
+The inference framework, pinned to https://github.com/jorge-menjivar/burn at
+revision b9813dc447c5c0e89a1e871a80c9fdfdb23809d2 (branch `wip/asr-combined`):
+upstream Burn plus the fork's fusion fixes, graph capture, attention over a
+cache with appended keys, the `rms_norm` and `rotary_encoding` ops, and
+`burn-kquant`, which keeps the GGUF's Q4_K and Q6_K matrices as blocks on the
+GPU and computes with them. The decoder stack in `src/qwen3/transformer.rs` is
+adapted from the fork's `examples/qwen3-tts`, by way of the Super Voice Qwen
+ASR backend. The CubeCL and cubek Burn builds against are pinned to forks too:
+https://github.com/jorge-menjivar/cubecl at revision
+d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4 (`wip/cubecl-coal-new`) and
+https://github.com/jorge-menjivar/cubek at revision
+0b1a854ea6a1f41152885ba6041d48024362d361 (`wip/cubek-asr-combined`), both
+MIT / Apache-2.0, Copyright (c) 2022 Nathaniel Simard & CubeCL Framework
+Contributors.
+
+
+## ggml / llama.cpp — MIT
+
+Copyright (c) 2023-2024 The ggml authors. https://github.com/ggml-org/llama.cpp
+
+The Q4_K and Q6_K block layouts and their dequantization in `src/gguf.rs`, and
+in `burn-kquant`'s kernels, follow ggml's (`dequantize_row_q4_K` and
+`dequantize_row_q6_K` in `ggml-quants.c`). The model file is llama.cpp's GGUF
+format.
+
+
+## candle — MIT / Apache-2.0
+
+Copyright (c) 2023 The candle contributors. https://github.com/huggingface/candle
+
+This backend ran `candle_transformers::models::quantized_qwen3` at
+https://github.com/jorge-menjivar/candle revision eef47d5 before the port to
+Burn. The port was checked against it (`docs/port-notes.md`), and its GGUF
+dequantization against candle's `k_quants.rs`.
+
+
+## Fetched at runtime, not redistributed here
+
+The Super Voice daemon downloads these to the user's machine, pinned by
+revision and SHA-256 in `backend.toml`.
+
+  * S1-mini by Superwhisper, release v1, as its Q4_K_M GGUF
+    (https://huggingface.co/superwhisper/s1-mini-GGUF), with the tokenizer
+    and `config.json` from https://huggingface.co/superwhisper/s1-mini.
+    Apache-2.0 with a naming term: anything that uses the model must keep
+    identifying it as "S1-mini" by "Superwhisper". See
+    https://huggingface.co/superwhisper/s1-mini/blob/main/LICENSE.
+  * S1-mini is fine-tuned from Qwen3-0.6B (https://huggingface.co/Qwen/Qwen3-0.6B),
+    Apache-2.0, Copyright Alibaba Cloud, Qwen team.

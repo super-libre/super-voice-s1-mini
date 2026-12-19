@@ -4,6 +4,8 @@
 # declares. A local, installable copy of the binary — never committed; the
 # release workflow builds its own from source.
 /super-voice-backend-s1-mini
+# Which accelerator that binary was built for, written with it.
+/build.json
 
 # Model files provisioned by the daemon (or by hand for the gated E2E test).
 # Never committed: the manifest names where to fetch them.

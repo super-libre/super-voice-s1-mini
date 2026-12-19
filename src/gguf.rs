@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail, ensure};
 use burn::tensor::f16;
 
 /// Elements in a k-quant block.
-const QK_K: usize = 256;
+pub(crate) const QK_K: usize = 256;
 
 /// Data offsets are multiples of this unless the file says otherwise.
 const DEFAULT_ALIGNMENT: u64 = 32;
