@@ -15,6 +15,9 @@
 # a build that kept the default `flex` alongside `cuda` would carry two
 # backends.
 
+# Windows has no `sh`: recipes run in cmd there.
+set windows-shell := ["cmd.exe", "/c"]
+
 # Default: build release
 default: build-release
 
