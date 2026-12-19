@@ -133,6 +133,7 @@ async fn a_prepare_settles() {
 
 /// The daemon stops a backend with SIGTERM: it exits cleanly and takes its
 /// socket with it.
+#[cfg(unix)]
 #[tokio::test]
 async fn sigterm_stops_the_backend_and_removes_its_socket() {
     let dir = tempfile::tempdir().unwrap();

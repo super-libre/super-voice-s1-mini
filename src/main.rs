@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! S1-mini subprocess backend: serves the Super Voice `/v1` contract over a
-//! pathname Unix socket (`SUPER_VOICE_BACKEND_SOCKET`) for the **post-processor**
-//! role, loading the model from `SUPER_VOICE_BACKEND_DIR/models/<name>`.
+//! pathname Unix socket (`SUPER_VOICE_BACKEND_SOCKET`), or on Windows the
+//! named pipe the daemon hands down (see `transport`), for the
+//! **post-processor** role, loading the model from
+//! `SUPER_VOICE_BACKEND_DIR/models/<name>`.
 //! Self-contained — no super-voice deps.
 //!
 //! The daemon hands a finished transcript to `POST /v1/process`; this backend
@@ -29,6 +31,7 @@ mod model_thread;
 mod progress;
 mod prompt;
 mod qwen3;
+mod transport;
 mod vocabulary;
 
 use std::ffi::OsString;
@@ -48,7 +51,6 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::net::UnixListener;
 
 use engine::{Engine, MODELS};
 use model_thread::ModelThread;
@@ -183,7 +185,7 @@ fn exit_now() -> ! {
 /// How long a shutdown waits for the model thread.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
-/// Names the Unix socket to bind.
+/// Names the Unix socket to bind, or on Windows the pipe to serve.
 const ENV_SOCKET: &str = "SUPER_VOICE_BACKEND_SOCKET";
 /// Names the backend's own directory.
 const ENV_DIR: &str = "SUPER_VOICE_BACKEND_DIR";
@@ -270,36 +272,30 @@ async fn serve(backend_dir: PathBuf) -> anyhow::Result<()> {
     let socket = PathBuf::from(
         backend_var(ENV_SOCKET).with_context(|| format!("{ENV_SOCKET} must be set"))?,
     );
-    // Before the socket exists: the daemon may send SIGTERM as soon as it
-    // sees it, and one that lands before the handler kills the process
-    // outright, leaving the socket behind.
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing the SIGTERM handler")?;
+    let mut terminate = transport::Terminate::install()?;
 
     let state = Arc::new(AppState::new(backend_dir));
     let app = router(Arc::clone(&state));
 
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let _ = std::fs::remove_file(&socket);
-    let listener =
-        UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
-    log::info!("S1-mini backend serving /v1 on {}", socket.display());
+    let mut listener = transport::Listener::bind(&socket)?;
+    log::info!(
+        "S1-mini backend serving /v1 on {}",
+        listener.path().display()
+    );
 
     loop {
-        let (stream, _) = tokio::select! {
+        let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok(pair) => pair,
+                Ok(stream) => stream,
                 Err(e) => {
                     log::error!("accept failed: {e}");
                     continue;
                 }
             },
             // The daemon stops a backend with SIGTERM: close the socket and go.
-            _ = terminate.recv() => {
+            () = terminate.recv() => {
                 log::info!("SIGTERM; shutting down");
-                let _ = std::fs::remove_file(&socket);
+                listener.remove();
                 if !state.shut_down().await {
                     exit_now();
                 }
