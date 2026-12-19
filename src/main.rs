@@ -194,6 +194,15 @@ fn cache_dir() -> PathBuf {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Asked by `just stage`, for the `build.json` it writes beside the binary.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--built-for")
+    {
+        println!("{}", engine::BUILT_FOR);
+        return Ok(());
+    }
+
     // CubeCL's ROCm compiler logs its whole IR after every pass at `info`,
     // and the daemon runs backends at `info`. So it starts at `warn`, which
     // `RUST_LOG` can still raise by naming it.
