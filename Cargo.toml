@@ -26,9 +26,10 @@
     features         = ["json", "tokio"]
   }
   # The model in `src/qwen3` is written against Burn, pinned by revision to
-  # the fork's `wip/asr-combined` branch, which the Whisper, Voxtral, Qwen ASR
+  # the fork's `wip/burn-kquant-windows` branch, which the Voxtral, Qwen ASR
   # and Qwen TTS backends pin too: upstream Burn main plus what the fork
-  # carries.
+  # carries. It is `wip/asr-combined`, which Whisper pins, plus a fix that
+  # lets the GGUF reader build on Windows.
   # This backend uses its fusion fix, `burn-kquant`, attention over a cache
   # with the step's own keys appended, and the `rms_norm` and
   # `rotary_encoding` ops. `burn` has no stability guarantee between
@@ -40,7 +41,7 @@
   # compiled them ahead of time for one compute capability per build.
   burn       = {
     git      = "https://github.com/jorge-menjivar/burn.git",
-    rev      = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    rev      = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
     features = ["default", "cubecl"]
   }
   # Keeps the GGUF's Q4_K and Q6_K matrices as blocks on the GPU and computes
@@ -49,7 +50,7 @@
   # only its host dequantizer and Burn's own norms.
   burn-kquant = {
     git              = "https://github.com/jorge-menjivar/burn.git",
-    rev              = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    rev              = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
     default-features = false
   }
   # Applies the weights this backend dequantizes from the GGUF to the
@@ -57,7 +58,7 @@
   # `src/gguf.rs`, not by one of burn-store's own formats.
   burn-store = {
     git              = "https://github.com/jorge-menjivar/burn.git",
-    rev              = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    rev              = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
     default-features = false,
     features         = ["std"]
   }
@@ -65,7 +66,7 @@
   # before the next step is queued (`src/qwen3/model.rs`).
   burn-std   = {
     git              = "https://github.com/jorge-menjivar/burn.git",
-    rev              = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    rev              = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
     default-features = false,
     features         = ["std"]
   }
