@@ -612,7 +612,11 @@ async fn process(
             s2.cancel.store(false, Ordering::SeqCst);
             s2.in_flight.store(true, Ordering::SeqCst);
             let _idle = Idle(&s2.in_flight);
-            engine.normalize(&to_model, control, &s2.cancel)
+            let normalized = engine.normalize(&to_model, control, &s2.cancel);
+            // Released whether or not the request failed: a failed request's
+            // memory is just as dead.
+            engine.release_memory();
+            normalized
         })
         .await;
 

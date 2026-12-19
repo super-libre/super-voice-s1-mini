@@ -553,6 +553,25 @@ impl Engine {
         self.device_name
     }
 
+    /// Hand the device memory nothing holds any more back to the driver, once
+    /// a request is done.
+    ///
+    /// The pools keep the pages a request's prefill and steps lived in, so an
+    /// idle backend would otherwise hold the working memory of its longest
+    /// request on top of the weights for as long as it stays loaded. It takes
+    /// a few milliseconds, and the next request allocates the pages again.
+    ///
+    /// Synced after. On CUDA the pages are freed in stream order, into the
+    /// driver's own pool, which hands them back to the system only at the next
+    /// synchronization.
+    pub fn release_memory(&self) {
+        let device = self.model.device();
+        device.memory_cleanup();
+        if let Err(e) = device.sync() {
+            log::warn!("syncing the device after releasing its memory failed: {e:?}");
+        }
+    }
+
     /// Drop the model and wait until the device has freed it.
     pub fn release(self) {
         let device = self.model.device().clone();
