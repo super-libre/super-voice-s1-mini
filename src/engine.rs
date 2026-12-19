@@ -660,7 +660,7 @@ impl Engine {
             );
         }
         let mut outputs = Vec::with_capacity(pieces.len());
-        for piece in &pieces {
+        for (index, piece) in pieces.iter().enumerate() {
             let prompt = format_prompt(piece, control);
             // A decode that never ended its turn ran on past the piece, and
             // what it wrote after the piece is not what the user said; a
@@ -668,7 +668,7 @@ impl Engine {
             // Either way the piece keeps its words, uncleaned, and the rest
             // are still cleaned.
             let output = self
-                .generate(&prompt, cancel)?
+                .generate(&prompt, (index + 1, pieces.len()), cancel)?
                 .filter(|output| guard.keeps(piece, output))
                 .unwrap_or_else(|| piece.clone());
             outputs.push(output);
@@ -691,7 +691,14 @@ impl Engine {
     ///
     /// `None` when the decode never ends its turn: it falls into a loop (see
     /// [`LOOP_SPAN`]), or runs to its cap.
-    fn generate(&mut self, prompt: &str, cancel: &AtomicBool) -> Result<Option<String>> {
+    ///
+    /// `piece` is which piece of how many the prompt holds, for the log.
+    fn generate(
+        &mut self,
+        prompt: &str,
+        piece: (usize, usize),
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>> {
         // A cancel between the pieces of a long transcript spares the rest
         // their prefills.
         if cancel.load(Ordering::SeqCst) {
@@ -737,10 +744,15 @@ impl Engine {
                 format!("hit the {max_new}-token cap")
             };
             let text = self.tokenizer.decode(&generated, true).unwrap_or_default();
+            let (n, of) = piece;
+            // What it wrote is the user's words: debug only.
             log::warn!(
-                "the decode {why} without an end-of-turn token; keeping the piece as \
-                 it was. It wrote: {text:?}"
+                "the decode of piece {n} of {of} {why} without an end-of-turn token; keeping \
+                 the piece as it was. It wrote {} tokens, {} chars",
+                generated.len(),
+                text.chars().count()
             );
+            log::debug!("the decode of piece {n} of {of} wrote: {text:?}");
             return Ok(None);
         }
         let text = self
