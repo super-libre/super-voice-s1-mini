@@ -22,7 +22,6 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -132,8 +131,36 @@ impl Gguf {
     /// If the file cannot be read.
     pub fn read(&self, tensor: &TensorInfo) -> std::io::Result<Vec<u8>> {
         let mut bytes = vec![0; tensor.byte_len()];
-        self.file.read_exact_at(&mut bytes, tensor.offset)?;
+        read_exact_at(&self.file, &mut bytes, tensor.offset)?;
         Ok(bytes)
+    }
+}
+
+/// Fill `buf` from `offset` in `file`, at that offset rather than the file's
+/// cursor, so that reads need not take turns.
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.read_exact_at(buf, offset)
+    }
+    // Windows has no `read_exact_at`, only the `pread` itself.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        let (mut buf, mut offset) = (buf, offset);
+        while !buf.is_empty() {
+            match file.seek_read(buf, offset) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
