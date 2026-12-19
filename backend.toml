@@ -169,6 +169,17 @@
   default     = "general"
   choices     = ["general", "email"]
 
+  # Not an axis of the control line: the backend's own check on what the
+  # model wrote (see src/guard.rs). On by default; a user who would rather
+  # have every cleanup, damaged or not, turns it off.
+
+[[options]]
+  name        = "safety_check"
+  label       = "Safety check"
+  description = "If a cleanup leaves out too many of the words you said, or writes far more than you said, use the transcript as it was instead. Small models sometimes drop a sentence or a clause; this gives you your words back when they do, uncleaned."
+  type        = "bool"
+  default     = true
+
   # A post-processor: the daemon drives this model over POST /v1/process with
   # a finished transcript, never over /v1/transcribe. Selected in the settings
   # app under Models → Post-processing.

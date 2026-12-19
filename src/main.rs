@@ -25,6 +25,7 @@ mod engine;
 #[cfg(test)]
 mod fixture;
 mod gguf;
+mod guard;
 #[cfg(test)]
 mod manifest_probe;
 mod model_thread;
@@ -53,6 +54,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use engine::{Engine, MODELS};
+use guard::Guard;
 use model_thread::ModelThread;
 use progress::{Phase, Report};
 use prompt::Control;
@@ -558,6 +560,16 @@ fn control_from_headers(headers: &HeaderMap) -> Control {
     })
 }
 
+/// Whether a request's cleanup is checked against its transcript, from its
+/// `x-stt-option-safety_check` header: on unless the user turned it off.
+fn guard_from_headers(headers: &HeaderMap) -> Guard {
+    Guard::from_option(
+        headers
+            .get(format!("x-stt-option-{}", Guard::OPTION))
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
 /// Clears the in-flight flag on every way out of a request, a panic included.
 struct Idle<'a>(&'a AtomicBool);
 
@@ -588,6 +600,7 @@ async fn process(
         );
     }
     let control = control_from_headers(&headers);
+    let guard = guard_from_headers(&headers);
     // The user's vocabulary, which the model cannot read: applied to the
     // transcript before the rewrite, and checked against the rewrite after it.
     let vocabulary = Vocabulary::from_header(
@@ -608,7 +621,10 @@ async fn process(
             s2.cancel.store(false, Ordering::SeqCst);
             s2.in_flight.store(true, Ordering::SeqCst);
             let _idle = Idle(&s2.in_flight);
-            let normalized = engine.normalize(&to_model, control, &s2.cancel);
+            // The guard compares each piece with the vocabulary already
+            // applied, so a piece it keeps as it was still has the user's
+            // spellings.
+            let normalized = engine.normalize(&to_model, control, guard, &s2.cancel);
             // Released whether or not the request failed: a failed request's
             // memory is just as dead.
             engine.release_memory();
@@ -1053,6 +1069,26 @@ mod tests {
             }
         );
         assert_eq!(control_from_headers(&HeaderMap::new()), Control::default());
+    }
+
+    /// The safety check is on unless its option header says off, in any
+    /// spelling a settings field could hold.
+    #[test]
+    fn the_guard_is_read_from_its_option_header() {
+        assert_eq!(guard_from_headers(&HeaderMap::new()), Guard::On);
+        for (value, guard) in [
+            ("false", Guard::Off),
+            (" Off ", Guard::Off),
+            ("0", Guard::Off),
+            ("no", Guard::Off),
+            ("true", Guard::On),
+            ("on", Guard::On),
+            ("maybe", Guard::On),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-stt-option-safety_check", value.parse().unwrap());
+            assert_eq!(guard_from_headers(&headers), guard, "{value:?}");
+        }
     }
 
     /// A router over a backend directory holding the fixture, loaded.
