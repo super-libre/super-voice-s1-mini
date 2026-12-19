@@ -121,6 +121,19 @@
   target = "x86_64-apple-darwin"
   accel  = "cpu"
 
+  # Windows. No CUDA or ROCm build for it yet: a GPU runs the Vulkan one.
+
+[[assets.subprocess]]
+  file       = "s1-mini-x86_64-pc-windows-msvc-vulkan.tar.gz"
+  target     = "x86_64-pc-windows-msvc"
+  accel      = "vulkan"
+  vulkan_api = "1.2"
+
+[[assets.subprocess]]
+  file   = "s1-mini-x86_64-pc-windows-msvc-cpu.tar.gz"
+  target = "x86_64-pc-windows-msvc"
+  accel  = "cpu"
+
   # The three axes of the control line S1-mini is steered with. Each is a
   # closed set the model was trained on, so each declares its `choices`: the
   # settings app offers them as a dropdown, and the daemon refuses to store
