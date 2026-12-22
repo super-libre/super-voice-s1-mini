@@ -69,9 +69,9 @@ weights still stands; its absolute numbers do not.
 | prefill, 40 tokens | 96 ms | 98 ms |
 | prefill, 100 tokens | 102 ms | 99 ms |
 
-The current build, measured on 2026-12-15 (the decode step and the memory are
-below). Memory is the process's, after a load with a warm kernel cache; the
-times are `model::tests::prefill_and_decode_times`, two runs each.
+The build of 2026-12-15 (the decode step and the memory are below; a first load
+now takes less). Memory is the process's, after a load with a warm kernel cache;
+the times are `model::tests::prefill_and_decode_times`, two runs each.
 
 | 2026-12-15 build | f16, dequantized | blocks |
 |---|---:|---:|
@@ -261,6 +261,12 @@ behind. With the blocks on the BC-250 (2026-12-15), the process's memory:
   which comes in its first 2–7 s, likely because the 2048-position cache is
   allocated while the load's temporary buffers are still held.
 - **A first load's idle memory** varies by 0.25 GiB from one run to the next.
+
+The tuning now keeps within memory budgets (`engine::configure_kernel_cache`),
+and a cleanup gives back what it left behind. On 2026-12-22 a first load on the
+BC-250 peaked at 1.18 GiB, against 2.93 GiB for the build before, and left
+0.80 GiB idle, against 1.09 GiB. On the RTX 3090 with CUDA the peak went from
+3.22 to 1.29 GiB and the idle memory from 2.05 to 0.96 GiB.
 
 On the CPU the process holds 3.1 GiB, the f32 weights, and peaks at 3.8 GiB
 while it loads. candle's CPU build held 1.1–1.2 GiB.

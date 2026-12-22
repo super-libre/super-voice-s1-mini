@@ -31,8 +31,8 @@ downloads the files again (0.48 GB).
   stores them, and the kernels compute with them directly. Each decode step is
   captured once per attention window and replayed as one submission. On an AMD
   BC-250 with the Vulkan build, the process holds 0.78 GiB idle and 1.01 GiB
-  while serving, and up to 2.94 GiB for a few seconds during a first load,
-  while it compiles and tunes its kernels (`docs/port-notes.md`).
+  while serving, and up to 1.18 GiB during a first load, while it compiles and
+  tunes its kernels (`docs/port-notes.md`).
 - **On the CPU**, the blocks are dequantized to f32 as the file loads; the
   process holds about 3.1 GiB.
 
