@@ -212,10 +212,10 @@
   supported_languages  = ["en"]
   supported_devices    = ["cpu", "gpu"]
   # On a GPU the GGUF's Q4_K and Q6_K blocks stay as they are, about 0.5 GB,
-  # beside a key/value cache sized for 2048 positions. The process's peak
-  # while serving, measured on an AMD BC-250 (Vulkan) after a first load:
-  # 1.36 GiB; plus 10%, rounded up to 0.1 GiB. A first load's tuning peaks
-  # higher for a few seconds (2.94 GiB there).
+  # beside a key/value cache sized for 2048 positions. The process takes the
+  # most on a first load, which compiles and tunes the kernels: 1.29 GiB with
+  # CUDA on an RTX 3090, 1.18 GiB with Vulkan on an AMD BC-250. The estimate is
+  # the larger plus 10%, rounded up to 0.1 GiB.
   estimated_vram_bytes = 1610612736
   prepare_files        = [
     "models/s1-mini/config.json",
